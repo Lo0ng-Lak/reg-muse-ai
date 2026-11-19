@@ -2090,7 +2090,7 @@ def test_dang_nhap_meta_thanh_cong_khong_kiem_tra():
 
 
 def test_dang_nhap_lai_het_cuu_khong_chon_nua():
-    assert cookie_web.con_cuu_duoc(
+    assert not cookie_web.con_cuu_duoc(
         "Chờ mãi không thấy form nhập email của Muse.ai."
     )
     assert cookie_web.con_cuu_duoc(

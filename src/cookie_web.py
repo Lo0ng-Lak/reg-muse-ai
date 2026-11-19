@@ -281,13 +281,15 @@ def _relogin_output_path():
 
 
 def con_cuu_duoc(reason):
-    """True khi lỗi là mạng, IP hoặc trang — lần sau vẫn đăng nhập lại được.
+    """True khi lỗi là mạng chập chờn — lần sau vẫn đăng nhập lại được.
 
-    Hết cứu khi hộp thư không còn gửi mã, Muse đòi thẻ mà lượt
-    này không nộp thẻ, hoặc màn liên kết không có đúng mail.
+    Hết cứu khi trang Muse không hiện form nhập email, hộp thư
+    không còn gửi mã, Muse đòi thẻ, hoặc màn liên kết không có
+    đúng mail. Những tài khoản đó không đưa vào lượt sau.
     """
     text = (reason or "").lower()
     het = (
+        "không thấy form nhập email",
         "không tìm thấy mã xác minh",
         "đòi nhập thẻ",
         "không khớp mail cần đăng nhập",
