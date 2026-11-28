@@ -140,6 +140,7 @@ def list_cookies(now=None):
                 "health": health.get("status", cookie_health.STATUS_UNKNOWN),
                 "health_checked_at": health.get("checked_at", ""),
                 "health_detail": health.get("detail", ""),
+                "health_nguon": health.get("nguon", ""),
             }
         )
 

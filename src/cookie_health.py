@@ -6,9 +6,9 @@ hồi...). Kiểm tra thật qua BrowserChecker: trình duyệt Chromium
 headless (không mở cửa sổ), gắn cookie vào rồi mở trang chủ
 Muse và đọc dấu hiệu trên trang:
 
-- Sống: trang trả về giao diện chat (ô chat "Ask Meta AI").
-- Die: trang trả về màn đăng nhập (URL chứa login/auth, hoặc
-  trang có nút Log in mà không có giao diện chat).
+- Sống: đang ở muse.ai, có ô chat, và không còn màn đăng nhập.
+- Die: bị đẩy về trang đăng nhập, hoặc trang vẫn hiện Log in.
+  Ô chat một mình không đủ — trang chưa đăng nhập cũng có.
 - Không rõ: trang không nhận diện được, hoặc mạng lỗi — không
   đoán mò sống/chết khi không chắc.
 
@@ -35,7 +35,13 @@ import paths
 _CACHE_LOCK = threading.Lock()
 
 
-MUSE_HOME_URL = "https://www.meta.ai/"
+MUSE_HOME_URL = "https://muse.ai/"
+# hatch_sess là cookie của muse.ai. Gắn thêm www.meta.ai vì
+# trang có thể chuyển qua lại giữa hai miền.
+COOKIE_URLS = (
+    "https://muse.ai/",
+    "https://www.meta.ai/",
+)
 CHECK_TIMEOUT_SECONDS = 10
 HEALTH_CACHE_FILE = "cookie_health.json"
 
@@ -43,26 +49,36 @@ HEALTH_CACHE_FILE = "cookie_health.json"
 # dấu hiệu helper dùng để nhận diện giao diện, xem
 # browser_helper._is_muse_chat_ui).
 ALIVE_MARKERS = ("Ask Meta AI",)
-
-# Dấu hiệu tài khoản đã bị Meta ngắt kết nối: đăng nhập xong vẫn
-# hiện màn này thay vì giao diện chat — cookie đã chết, đăng nhập
-# lại cũng không cứu được (gặp 2026-11-19).
 DEAD_MARKERS = ("muse is disconnected", "we disconnected muse")
 
 STATUS_ALIVE = "song"
 STATUS_DEAD = "chet"
 STATUS_UNKNOWN = "khong-ro"
+STATUS_HOPELESS = "het-cuu"
 
 STATUS_LABELS = {
     STATUS_ALIVE: "Hoạt động",
     STATUS_DEAD: "Die",
-    STATUS_UNKNOWN: "Chưa kiểm tra",
+    STATUS_UNKNOWN: "Chưa xác minh",
+    STATUS_HOPELESS: "Hết cứu",
 }
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36"
+)
+
+# Không cần ảnh, font, video để biết cookie sống hay chết —
+# chỉ cần chữ trên trang. Tắt những thứ này thì trang nhẹ hơn
+# và hết chờ sớm hơn.
+_HEAVY_RESOURCE_TYPES = ("image", "media", "font")
+_BROWSER_LAUNCH_ARGS = (
+    "--disable-gpu",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--mute-audio",
+    "--blink-settings=imagesEnabled=false",
 )
 
 
@@ -79,6 +95,49 @@ def _default_fetch(url, cookie, timeout):
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read().decode("utf-8", errors="replace")
         return response.geturl(), body
+
+
+def _ket_luan_dang_nhap(url, body):
+    """Đọc URL + HTML sau khi gắn cookie.
+
+    Còn sống chỉ khi đang ở muse.ai, có ô chat, và không còn
+    chữ đăng nhập. Trả None khi chưa đủ dấu hiệu.
+    """
+    lowered_url = (url or "").lower()
+    lowered_body = (body or "").lower()
+    if any(marker in lowered_body for marker in DEAD_MARKERS):
+        return (
+            STATUS_DEAD,
+            "tài khoản bị ngắt kết nối (Muse is disconnected)",
+        )
+    if (
+        "login" in lowered_url
+        or "auth.meta.com" in lowered_url
+        or "log in or create an account" in lowered_body
+        or "sign in to continue" in lowered_body
+    ):
+        return STATUS_DEAD, "bị đẩy về màn đăng nhập"
+    in_app = "muse.ai" in lowered_url and not any(
+        part in lowered_url
+        for part in (
+            "/access",
+            "signup",
+            "sign-up",
+            "checkpoint",
+            "verification",
+            "onboarding",
+            "welcome",
+        )
+    )
+    has_chat = any(
+        marker.lower() in lowered_body for marker in ALIVE_MARKERS
+    )
+    has_login = "log in" in lowered_body or "sign in" in lowered_body
+    if in_app and has_chat and not has_login:
+        return STATUS_ALIVE, "đã đăng nhập vào giao diện Muse"
+    if has_login:
+        return STATUS_DEAD, "trang hiện màn đăng nhập"
+    return None
 
 
 def check_cookie(cookie, fetcher=None, url=MUSE_HOME_URL):
@@ -102,16 +161,9 @@ def check_cookie(cookie, fetcher=None, url=MUSE_HOME_URL):
         return STATUS_UNKNOWN, f"không gọi được Muse ({error})"
     except Exception as error:
         return STATUS_UNKNOWN, f"không kiểm tra được ({error})"
-    lowered_url = (final_url or "").lower()
-    lowered_body = (body or "").lower()
-    if any(marker.lower() in lowered_body for marker in ALIVE_MARKERS):
-        return STATUS_ALIVE, "vào được giao diện chat"
-    if "login" in lowered_url or "auth.meta.com" in lowered_url:
-        return STATUS_DEAD, "bị đẩy về màn đăng nhập"
-    if "log in" in lowered_body:
-        return STATUS_DEAD, "trang hiện màn đăng nhập"
-    if any(marker in lowered_body for marker in DEAD_MARKERS):
-        return STATUS_DEAD, "tài khoản bị ngắt kết nối (Muse is disconnected)"
+    verdict = _ket_luan_dang_nhap(final_url, body)
+    if verdict is not None:
+        return verdict
     return STATUS_UNKNOWN, "trang trả về không nhận diện được"
 
 
@@ -145,26 +197,53 @@ def check_and_cache(email, cookie, fetcher=None, checker=None,
                     fast_checker=None):
     """Kiểm tra cookie của một email rồi lưu kết quả vào cache.
 
-    Trả về dict {status, checked_at, detail}. `checker` là một
-    BrowserChecker đã mở (job kiểm tra dùng chung một browser
-    cho cả lượt); không đưa thì dùng check_cookie qua urllib.
-    `fast_checker` là một ApiChecker đã mở: thử yêu cầu nhanh
-    trước, chỉ qua trình duyệt khi yêu cầu nhanh không kết luận
-    được (chưa rõ) — kết luận sống/chết từ yêu cầu nhanh được
-    giữ nguyên, không kiểm tra lại.
+    Trả về dict {status, checked_at, detail}. Có `checker`
+    (trình duyệt) thì luôn dùng trình duyệt: gắn cookie, mở
+    muse.ai, chỉ ghi Còn sống khi đã vào giao diện và không
+    còn màn đăng nhập. Không có trình duyệt thì dùng yêu cầu
+    nhanh, và yêu cầu nhanh không được kết luận Còn sống.
     """
-    if fast_checker is not None:
-        status, detail = fast_checker.check(cookie)
-        if status == STATUS_UNKNOWN and checker is not None:
-            status, detail = checker.check(cookie)
-        elif status == STATUS_UNKNOWN:
-            status, detail = check_cookie(cookie, fetcher=fetcher)
-    elif checker is not None:
+    if checker is not None:
         status, detail = checker.check(cookie)
+        nguon = "trinh-duyet"
+    elif fast_checker is not None:
+        status, detail = fast_checker.check(cookie)
+        nguon = ""
+        if status == STATUS_ALIVE:
+            status, detail = (
+                STATUS_UNKNOWN,
+                "yêu cầu nhanh không chứng minh được đăng nhập",
+            )
     else:
         status, detail = check_cookie(cookie, fetcher=fetcher)
+        nguon = ""
     entry = {
         "status": status,
+        "checked_at": datetime.now().astimezone().isoformat(
+            timespec="seconds"
+        ),
+        "detail": detail,
+        "nguon": nguon,
+    }
+    with _CACHE_LOCK:
+        cache = load_health_cache()
+        cache[(email or "").strip().lower()] = entry
+        save_health_cache(cache)
+    return entry
+
+
+def ghi_con_song(email, detail="đăng nhập lại xong, đã vào được chat"):
+    """Ghi tài khoản là còn sống sau khi đăng nhập lại lấy được cookie.
+
+    Đăng nhập lại đã vào chat và có hatch_sess. Cache kiểm tra
+    vẫn đang giữ Die của cookie cũ thì số Còn sống không tăng
+    và số Die không giảm. Ghi đè kết quả đó.
+    """
+    key = (email or "").strip().lower()
+    if not key:
+        return None
+    entry = {
+        "status": STATUS_ALIVE,
         "checked_at": datetime.now().astimezone().isoformat(
             timespec="seconds"
         ),
@@ -172,9 +251,109 @@ def check_and_cache(email, cookie, fetcher=None, checker=None,
     }
     with _CACHE_LOCK:
         cache = load_health_cache()
-        cache[(email or "").strip().lower()] = entry
+        cache[key] = entry
         save_health_cache(cache)
     return entry
+
+
+def ghi_het_cuu(email, detail):
+    """Ghi tài khoản là hết cứu: đăng nhập lại không lấy lại được.
+
+    Die còn có thể đăng nhập lại. Hết cứu thì không đưa vào
+    lượt đăng nhập lại nữa. detail là lý do cụ thể.
+    """
+    key = (email or "").strip().lower()
+    if not key:
+        return None
+    entry = {
+        "status": STATUS_HOPELESS,
+        "checked_at": datetime.now().astimezone().isoformat(
+            timespec="seconds"
+        ),
+        "detail": detail or "hết cứu",
+    }
+    with _CACHE_LOCK:
+        cache = load_health_cache()
+        cache[key] = entry
+        save_health_cache(cache)
+    return entry
+
+
+def nang_dang_nhap_meta_thanh_song(rows, da_vao):
+    """Mail đã vào Muse từ Meta mà cookie này chưa được kiểm tra.
+
+    Vào được chat là còn sống tại lúc lấy cookie. Chưa có kết quả
+    kiểm tra sau mốc đó thì ghi Còn sống, để vòng kiểm tra không
+    mở trình duyệt cho đúng tài khoản vừa đăng nhập. Đã kiểm tra
+    sau lúc lấy cookie thì giữ kết quả đó.
+    da_vao: email (chữ thường) -> thời điểm đăng nhập.
+    """
+    if not da_vao:
+        return False
+    by_email = {
+        (row.get("email") or "").strip().lower(): row for row in rows
+    }
+    changed = False
+    with _CACHE_LOCK:
+        cache = load_health_cache()
+        for email, when_login in da_vao.items():
+            row = by_email.get((email or "").strip().lower())
+            if not row:
+                continue
+            cookie = row.get("cookie") or ""
+            taken = row.get("cookie_taken_at") or when_login or ""
+            if "hatch_sess=" not in cookie or not taken:
+                continue
+            current = cache.get(email) or {}
+            checked = current.get("checked_at") or ""
+            if checked and checked >= taken:
+                continue
+            cache[(email or "").strip().lower()] = {
+                "status": STATUS_ALIVE,
+                "checked_at": taken,
+                "detail": "đăng nhập Muse từ Meta xong, đã vào được chat",
+            }
+            changed = True
+        if changed:
+            save_health_cache(cache)
+    return changed
+
+
+def nang_cookie_moi_thanh_song(rows):
+    """Cookie lấy sau lần kiểm tra gần nhất thì tính là còn sống.
+
+    Dùng cho các lượt đăng nhập lại đã ghi cookie mới trước khi
+    có bước ghi Còn sống. Chỉ nâng khi đã từng kiểm tra và mốc
+    lấy cookie đứng sau mốc kiểm tra.
+    """
+    changed = False
+    with _CACHE_LOCK:
+        cache = load_health_cache()
+        for row in rows:
+            email = (row.get("email") or "").strip().lower()
+            cookie = row.get("cookie") or ""
+            taken = row.get("cookie_taken_at") or ""
+            if (
+                not email
+                or "hatch_sess=" not in cookie
+                or not taken
+            ):
+                continue
+            current = cache.get(email) or {}
+            checked = current.get("checked_at") or ""
+            if not checked or taken <= checked:
+                continue
+            if current.get("status") == STATUS_ALIVE:
+                continue
+            cache[email] = {
+                "status": STATUS_ALIVE,
+                "checked_at": taken,
+                "detail": "cookie mới sau đăng nhập lại",
+            }
+            changed = True
+        if changed:
+            save_health_cache(cache)
+    return changed
 
 
 BROWSER_CHECK_TIMEOUT_MS = 20000
@@ -213,6 +392,95 @@ def _is_challenge_page(body):
             "cloudflare",
         )
     )
+
+
+def _chan_tai_nguyen_nang(context):
+    """Chặn ảnh, font, video trên context kiểm tra.
+
+    Context giả trong test không có route() thì bỏ qua.
+    """
+    route = getattr(context, "route", None)
+    if route is None:
+        return
+
+    def _handle(request_route):
+        request = getattr(request_route, "request", None)
+        kind = getattr(request, "resource_type", "")
+        if kind in _HEAVY_RESOURCE_TYPES:
+            request_route.abort()
+        else:
+            request_route.continue_()
+
+    try:
+        route("**/*", _handle)
+    except Exception:
+        pass
+
+
+def _thay_o_chat(page):
+    """True khi ô chat đã có trên trang.
+
+    Hỏi đúng phần tử thay vì kéo cả HTML (page.content() nặng
+    và chậm trên SPA). Trang giả không có get_by_placeholder
+    thì trả None để người gọi đọc HTML như cũ.
+    """
+    probe = getattr(page, "get_by_placeholder", None)
+    if probe is None:
+        return None
+    try:
+        return probe("Ask Meta AI").count() > 0
+    except Exception:
+        return None
+
+
+def _locator_dang_hien(locator):
+    try:
+        if locator.count() <= 0:
+            return False
+        first = getattr(locator, "first", locator)
+        visible = getattr(first, "is_visible", None)
+        if visible is None:
+            return True
+        return bool(visible())
+    except Exception:
+        return False
+
+
+def _thay_man_dang_nhap(page):
+    """True khi màn đăng nhập đang hiện trước mắt.
+
+    Chỉ nhận tiêu đề hoặc nút đang nhìn thấy. Chữ "Log in" nằm
+    trong mã trang của tài khoản đã vào Muse không tính — đó là
+    lý do xuất báo Die trong khi kiểm tra lại thì vẫn còn sống.
+    Không hỏi được phần tử thì trả None để đọc HTML.
+    """
+    text = getattr(page, "get_by_text", None)
+    role = getattr(page, "get_by_role", None)
+    if text is None and role is None:
+        return None
+    try:
+        if text is not None:
+            for heading in (
+                "Log in or create an account",
+                "Sign in to continue",
+            ):
+                try:
+                    loc = text(heading, exact=True)
+                except TypeError:
+                    return None
+                if _locator_dang_hien(loc):
+                    return True
+        if role is not None:
+            for name in ("Log in", "Sign in"):
+                try:
+                    loc = role("button", name=name, exact=True)
+                except TypeError:
+                    break
+                if _locator_dang_hien(loc):
+                    return True
+        return False
+    except Exception:
+        return None
 
 
 def clean_cookie_pairs(pairs):
@@ -299,7 +567,8 @@ class BrowserChecker:
         try:
             self._playwright = sync_playwright().start()
             self._browser = self._playwright.chromium.launch(
-                headless=True
+                headless=True,
+                args=list(_BROWSER_LAUNCH_ARGS),
             )
         except Exception as error:
             self.close()
@@ -339,6 +608,7 @@ class BrowserChecker:
         if not any(name == "hatch_sess" for name, _ in pairs):
             return STATUS_DEAD, "không có hatch_sess"
         context = self._browser.new_context()
+        _chan_tai_nguyen_nang(context)
         try:
             try:
                 context.add_cookies(
@@ -346,8 +616,9 @@ class BrowserChecker:
                         {
                             "name": name,
                             "value": value,
-                            "url": MUSE_HOME_URL,
+                            "url": cookie_url,
                         }
+                        for cookie_url in COOKIE_URLS
                         for name, value in pairs
                     ]
                 )
@@ -371,7 +642,7 @@ class BrowserChecker:
                 except Exception as error:
                     return (
                         STATUS_UNKNOWN,
-                        f"không mở được meta.ai ({error})",
+                        f"không mở được muse.ai ({error})",
                     )
                 # Chờ trang ổn định rồi mới đọc: meta.ai là SPA,
                 # load xong vẫn còn điều hướng/challenge/render —
@@ -382,23 +653,55 @@ class BrowserChecker:
                 )
                 while True:
                     url = (page.url or "").lower()
-                    if "login" in url or "auth.meta.com" in url:
+                    # Màn đăng nhập đang hiện thì mới là Die.
+                    # Chữ "Log in" trong mã trang, hoặc URL vừa
+                    # lướt qua chữ login lúc chuyển trang, không
+                    # được kết luận chết.
+                    dang_nhap = _thay_man_dang_nhap(page)
+                    chat = _thay_o_chat(page)
+                    in_app = "muse.ai" in url and not any(
+                        part in url
+                        for part in (
+                            "/access",
+                            "signup",
+                            "sign-up",
+                            "checkpoint",
+                            "verification",
+                            "onboarding",
+                            "welcome",
+                        )
+                    )
+                    if chat is True and dang_nhap is False and in_app:
+                        return (
+                            STATUS_ALIVE,
+                            "đã đăng nhập vào giao diện Muse",
+                        )
+                    if dang_nhap is True:
+                        return STATUS_DEAD, "trang hiện màn đăng nhập"
+                    het_gio = time.monotonic() >= deadline
+                    on_login = (
+                        "login" in url or "auth.meta.com" in url
+                    )
+                    if het_gio and on_login:
                         return STATUS_DEAD, "bị đẩy về màn đăng nhập"
+                    # Playwright thật: chưa thấy dấu hiệu thì chưa
+                    # kéo cả HTML. Chỉ đọc HTML khi không hỏi
+                    # được phần tử (trang giả) hoặc đã hết giờ
+                    # (để nhận trang challenge).
+                    probed = chat is not None or dang_nhap is not None
+                    if probed and not het_gio:
+                        page.wait_for_timeout(250)
+                        continue
                     try:
                         body = (page.content() or "").lower()
                     except Exception:
                         # Trang đang điều hướng: chưa đọc được,
                         # chờ tiếp thay vì kết luận.
                         body = ""
-                    if any(
-                        marker.lower() in body
-                        for marker in ALIVE_MARKERS
-                    ):
-                        return STATUS_ALIVE, "vào được giao diện chat"
-                    if "log in" in body or "sign in" in body:
-                        return STATUS_DEAD, "trang hiện màn đăng nhập"
-                    if any(marker in body for marker in DEAD_MARKERS):
-                        return STATUS_DEAD, "tài khoản bị ngắt kết nối (Muse is disconnected)"
+                    if not probed:
+                        verdict = _ket_luan_dang_nhap(url, body)
+                        if verdict is not None:
+                            return verdict
                     if time.monotonic() >= deadline:
                         if _is_challenge_page(body):
                             return (
@@ -519,27 +822,17 @@ class ApiChecker:
                 STATUS_UNKNOWN,
                 f"không gọi được (yêu cầu nhanh) ({error})",
             )
+        verdict = _ket_luan_dang_nhap(final_url, body)
+        if verdict is not None and verdict[0] == STATUS_DEAD:
+            status, detail = verdict
+            return status, detail + " (yêu cầu nhanh)"
         if any(
             marker.lower() in body for marker in ALIVE_MARKERS
         ):
             return (
-                STATUS_ALIVE,
-                "vào được giao diện chat (yêu cầu nhanh)",
-            )
-        if "login" in final_url or "auth.meta.com" in final_url:
-            return (
-                STATUS_DEAD,
-                "bị đẩy về màn đăng nhập (yêu cầu nhanh)",
-            )
-        if "log in" in body or "sign in" in body:
-            return (
-                STATUS_DEAD,
-                "trang hiện màn đăng nhập (yêu cầu nhanh)",
-            )
-        if any(marker in body for marker in DEAD_MARKERS):
-            return (
-                STATUS_DEAD,
-                "tài khoản bị ngắt kết nối (yêu cầu nhanh)",
+                STATUS_UNKNOWN,
+                "HTML có ô chat nhưng chưa chứng minh được "
+                "đăng nhập (yêu cầu nhanh)",
             )
         return (
             STATUS_UNKNOWN,

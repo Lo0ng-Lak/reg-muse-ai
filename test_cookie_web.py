@@ -390,7 +390,7 @@ def test_health_alive_when_chat_ui():
     status, _detail = cookie_health.check_cookie(
         COOKIE_LIVE,
         fetcher=_fake_fetch(
-            "https://www.meta.ai/",
+            "https://muse.ai/",
             '<html><body><textarea placeholder="Ask Meta AI">'
             "</textarea></body></html>",
         ),
@@ -467,7 +467,7 @@ def test_health_cache_roundtrip_and_list_enrichment():
         "a@fexpost.com",
         COOKIE_LIVE,
         fetcher=_fake_fetch(
-            "https://www.meta.ai/",
+            "https://muse.ai/",
             '<html><body><textarea placeholder="Ask Meta AI">'
             "</textarea></body></html>",
         ),
@@ -699,6 +699,7 @@ def test_http_import_export_excel():
         ), data
         status, body = _http("GET", url + "/api/cookies")
         assert json.loads(body)["stats"]["total"] == 1, body
+        cookie_health.ghi_con_song("imp@fexpost.com")
         status, body = _http("GET", url + "/api/export-excel")
         assert status == 200, status
         assert body[:2] == b"PK"  # xlsx là file zip
@@ -736,8 +737,8 @@ def test_dashboard_script_parses_and_handlers_escaped():
     assert "j.emails.map(esc).join" not in script, script
     assert "(j.emails||[]).length" in script, script
     assert "Đang kiểm tra…" in script, script
-    assert "healthCell" in script, script
-    for handler in ("copyCookie", "checkOne", "refreshOne", "deleteCookie"):
+    assert "healthBadge" in script, script
+    for handler in ("checkOne", "refreshOne", "deleteCookie"):
         assert (
             f"{handler}(&quot;\"+esc(c.email)+\"&quot;,this)"
             in script
@@ -775,7 +776,7 @@ def test_stats_counts_unchecked_separately_from_dead():
         "a@fexpost.com",
         COOKIE_LIVE,
         fetcher=_fake_fetch(
-            "https://www.meta.ai/",
+            "https://muse.ai/",
             '<html><body><textarea placeholder="Ask Meta AI">'
             "</textarea></body></html>",
         ),
@@ -791,9 +792,8 @@ def test_stats_counts_unchecked_separately_from_dead():
     stats = cookie_vault.cookie_stats(cookie_vault.list_cookies())
     assert stats["chua-kiem-tra"] == 1, stats
     assert stats["hoat-dong"] == 1 and stats["chet"] == 1, stats
-    # Kiểm tra rồi nhưng chưa rõ (lỗi mạng, như 403 hồi
-    # 2026-11-17) vẫn phải tính là chưa kiểm tra — số này
-    # chỉ về 0 khi đã có kết luận sống/chết thật.
+    # Lỗi mạng thì đã kiểm tra nhưng chưa có kết luận: tính
+    # là chưa xác minh, không lẫn vào Die hay Còn sống.
     def _boom(url, cookie, timeout):
         raise urllib.error.URLError("403")
 
@@ -801,7 +801,8 @@ def test_stats_counts_unchecked_separately_from_dead():
         "c@fexpost.com", COOKIE_LIVE, fetcher=_boom
     )
     stats = cookie_vault.cookie_stats(cookie_vault.list_cookies())
-    assert stats["chua-kiem-tra"] == 1, stats
+    assert stats["chua-kiem-tra"] == 0, stats
+    assert stats["chua-xac-minh"] == 1, stats
     assert stats["hoat-dong"] == 1 and stats["chet"] == 1, stats
 
 
@@ -855,6 +856,111 @@ def test_select_check_emails_scopes():
         "fresh@x.com",
         "het@x.com",
     ]
+
+
+def test_die_cu_duoc_kiem_tra_lai_die_da_mo_trang_thi_khong():
+    # Die chưa từng mở trình duyệt (lần kiểm tra cũ) phải được
+    # kiểm tra lại. Die đã mở muse.ai và thấy màn đăng nhập thì
+    # giữ nguyên, không mở lại.
+    now = _iso(_now())
+    cookies = [
+        {
+            "email": "cu@x.com",
+            "has_cookie": True,
+            "health": "chet",
+            "health_checked_at": now,
+            "health_nguon": "",
+        },
+        {
+            "email": "that@x.com",
+            "has_cookie": True,
+            "health": "chet",
+            "health_checked_at": now,
+            "health_nguon": "trinh-duyet",
+        },
+    ]
+    assert cookie_web._den_luc_kiem_tra_lai(cookies[0]) is True
+    assert cookie_web._den_luc_kiem_tra_lai(cookies[1]) is False
+    cookie_health.save_health_cache({
+        "cu@fexpost.com": {
+            "status": "chet",
+            "checked_at": now,
+            "detail": "bị đẩy về màn đăng nhập",
+        }
+    })
+    seen = []
+
+    class _MoLai:
+        def start(self):
+            pass
+
+        def check(self, cookie):
+            seen.append(cookie)
+            return "song", "đã đăng nhập vào giao diện Muse"
+
+        def close(self):
+            pass
+
+    web = cookie_web.CookieWeb()
+    job = web._new_job(["cu@fexpost.com"], "check")
+    counts = {"song": 0, "chet": 0, "khong-ro": 0}
+    web._check_slice(
+        job,
+        ["cu@fexpost.com"],
+        {"cu@fexpost.com": COOKIE_LIVE},
+        lambda: _MoLai(),
+        counts,
+        [],
+        threading.Lock(),
+        fast_factory=lambda: _MoLai(),
+    )
+    assert seen == [COOKIE_LIVE], (seen, job)
+    assert counts["song"] == 1, (counts, job)
+    saved = cookie_health.load_health_cache()["cu@fexpost.com"]
+    assert saved["status"] == "song", saved
+    assert saved["nguon"] == "trinh-duyet", saved
+
+
+def test_kiem_tra_tat_ca_van_mo_trang_khi_vua_ghi_song():
+    # Bấm Kiểm tra tất cả không được lấy nhãn Còn sống cũ rồi
+    # báo xong. Phải mở trang.
+    cookie_health.save_health_cache({
+        "a@fexpost.com": {
+            "status": "song",
+            "checked_at": _iso(_now()),
+            "detail": "cũ",
+            "nguon": "trinh-duyet",
+        }
+    })
+    seen = []
+
+    class _Mo:
+        def start(self):
+            pass
+
+        def check(self, cookie):
+            seen.append(cookie)
+            return "chet", "trang hiện màn đăng nhập"
+
+        def close(self):
+            pass
+
+    web = cookie_web.CookieWeb()
+    job = web._new_job(["a@fexpost.com"], "check")
+    job["mo_trang"] = True
+    counts = {"song": 0, "chet": 0, "khong-ro": 0}
+    web._check_slice(
+        job,
+        ["a@fexpost.com"],
+        {"a@fexpost.com": COOKIE_LIVE},
+        lambda: _Mo(),
+        counts,
+        [],
+        threading.Lock(),
+        fast_factory=lambda: _Mo(),
+    )
+    assert seen == [COOKIE_LIVE], (seen, job)
+    assert counts["chet"] == 1, (counts, job)
 
 
 def test_start_check_all_khong_xep_chong_job():
@@ -1016,7 +1122,7 @@ def _browser_checker_with(page, timeout_ms=None):
 
 def test_browser_checker_song_khi_vao_duoc_chat():
     page = _FakePage(
-        "https://www.meta.ai/",
+        "https://muse.ai/",
         '<html><body><textarea placeholder="Ask Meta AI">'
         "</textarea></body></html>",
     )
@@ -1031,7 +1137,7 @@ def test_browser_checker_song_khi_vao_duoc_chat():
     assert browser.contexts[0].cookies[0]["name"] == "hatch_sess"
     assert (
         browser.contexts[0].cookies[0]["url"]
-        == "https://www.meta.ai/"
+        == "https://muse.ai/"
     )
     assert browser.contexts[0].closed
     assert page.closed
@@ -1063,7 +1169,7 @@ def test_browser_checker_cho_trang_on_dinh():
     # Trang đang điều hướng 2 lần đầu (content() ném lỗi),
     # lần 3 mới hiện ô chat -> vẫn kết luận sống.
     page = _FakePage(
-        "https://www.meta.ai/",
+        "https://muse.ai/",
         '<html><body><textarea placeholder="Ask Meta AI">'
         "</textarea></body></html>",
         fail_content_times=2,
@@ -1071,6 +1177,32 @@ def test_browser_checker_cho_trang_on_dinh():
     checker, browser = _browser_checker_with(page)
     status, _detail = checker.check(COOKIE_LIVE)
     assert status == "song", status
+    checker.close()
+
+
+def test_browser_checker_chet_khi_trang_chu_co_o_chat_va_nut_dang_nhap():
+    # Trang chưa đăng nhập vẫn có ô chat. Có thêm Log in thì
+    # cookie chưa đăng nhập được — Die, không phải Còn sống.
+    page = _FakePage(
+        "https://muse.ai/",
+        '<html><body><textarea placeholder="Ask Meta AI"></textarea>'
+        "<button>Log in</button></body></html>",
+    )
+    checker, _browser = _browser_checker_with(page)
+    status, detail = checker.check(COOKIE_LIVE)
+    assert status == "chet", (status, detail)
+    checker.close()
+
+
+def test_browser_checker_khong_song_khi_chi_mo_trang_meta():
+    page = _FakePage(
+        "https://www.meta.ai/",
+        '<html><body><textarea placeholder="Ask Meta AI">'
+        "</textarea></body></html>",
+    )
+    checker, _browser = _browser_checker_with(page, timeout_ms=300)
+    status, _detail = checker.check(COOKIE_LIVE)
+    assert status == "khong-ro", status
     checker.close()
 
 
@@ -1173,16 +1305,17 @@ def _api_checker_with(url, body, error=None):
     return checker, request
 
 
-def test_api_checker_song_khi_html_co_ask_meta_ai():
+def test_api_checker_khong_ket_luan_song_khi_chi_co_chu_chat():
+    # Trang chưa đăng nhập cũng có chữ "Ask Meta AI". Yêu cầu
+    # nhanh không được ghi Còn sống.
     checker, request = _api_checker_with(
-        "https://www.meta.ai/",
+        "https://muse.ai/",
         '<html><body><textarea placeholder="Ask Meta AI">'
         "</textarea></body></html>",
     )
     status, detail = checker.check(COOKIE_LIVE)
-    assert status == "song", (status, detail)
-    assert "yêu cầu nhanh" in detail, detail
-    # Cookie được gửi kèm trong header của yêu cầu nhanh.
+    assert status == "khong-ro", (status, detail)
+    assert "chưa chứng minh" in detail, detail
     assert "hatch_sess=live123" in request.last_headers["Cookie"]
     checker.close()
     assert request.disposed
@@ -1267,11 +1400,11 @@ def test_check_and_cache_dung_trinh_duyet_khi_yeu_cau_nhanh_khong_ro():
     fast.close()
 
 
-def test_check_and_cache_khong_dung_trinh_duyet_khi_yeu_cau_nhanh_ket_luan_duoc():
-    # Yêu cầu nhanh đã kết luận sống -> trình duyệt không được
-    # gọi (tiết kiệm một lần mở trang).
+def test_check_and_cache_mo_trinh_duyet_khi_yeu_cau_nhanh_thay_o_chat():
+    # Chữ "Ask Meta AI" không phải bằng chứng đăng nhập. Phải
+    # mở trình duyệt.
     fast, _request = _api_checker_with(
-        "https://www.meta.ai/",
+        "https://muse.ai/",
         '<html><body><textarea placeholder="Ask Meta AI">'
         "</textarea></body></html>",
     )
@@ -1281,7 +1414,24 @@ def test_check_and_cache_khong_dung_trinh_duyet_khi_yeu_cau_nhanh_ket_luan_duoc(
         fast_checker=fast,
     )
     assert entry["status"] == "song", entry
-    assert browser.checked == [], browser.checked
+    assert browser.checked == [COOKIE_LIVE], browser.checked
+    fast.close()
+
+
+def test_check_and_cache_van_mo_trinh_duyet_khi_yeu_cau_nhanh_bao_chet():
+    # Báo Die của một GET không thay cho việc mở trang. Có trình
+    # duyệt thì kết quả lấy từ trình duyệt.
+    fast, _request = _api_checker_with(
+        "https://muse.ai/login",
+        "<html><body>Log in</body></html>",
+    )
+    browser = _FakeChecker(status="song")
+    entry = cookie_health.check_and_cache(
+        "a@fexpost.com", COOKIE_LIVE, checker=browser,
+        fast_checker=fast,
+    )
+    assert entry["status"] == "song", entry
+    assert browser.checked == [COOKIE_LIVE], browser.checked
     fast.close()
 
 
@@ -1379,7 +1529,7 @@ class _FailingCookiesBrowser(_FakeBrowser):
 
 def test_browser_checker_bo_qua_cookie_loi():
     page = _FakePage(
-        "https://www.meta.ai/",
+        "https://muse.ai/",
         '<html><body><textarea placeholder="Ask Meta AI">'
         "</textarea></body></html>",
     )
@@ -1397,10 +1547,8 @@ def test_browser_checker_bo_qua_cookie_loi():
     }
     assert "xau" not in attached, attached
     assert attached["sb"] == "trung2", attached
-    assert all(
-        c["url"] == "https://www.meta.ai/"
-        for c in browser.contexts[0].cookies
-    )
+    urls = {c["url"] for c in browser.contexts[0].cookies}
+    assert "https://muse.ai/" in urls, urls
     checker.close()
 
 
@@ -1870,6 +2018,8 @@ TESTS = [
     test_stats_counts_unchecked_separately_from_dead,
     test_select_refresh_emails_scopes,
     test_select_check_emails_scopes,
+    test_die_cu_duoc_kiem_tra_lai_die_da_mo_trang_thi_khong,
+    test_kiem_tra_tat_ca_van_mo_trang_khi_vua_ghi_song,
     test_start_check_all_khong_xep_chong_job,
     test_check_job_reports_done_count,
     test_check_job_dung_ngay_khi_khong_mo_duoc_trinh_duyet,
@@ -1892,17 +2042,20 @@ TESTS = [
     test_browser_checker_khong_ro_khi_trang_la,
     test_browser_checker_cho_trang_on_dinh,
     test_browser_checker_chet_khi_trang_hien_sign_in,
+    test_browser_checker_chet_khi_trang_chu_co_o_chat_va_nut_dang_nhap,
+    test_browser_checker_khong_song_khi_chi_mo_trang_meta,
     test_browser_checker_challenge_page,
     test_browser_checker_khong_can_trinh_duyet_khi_thieu_hatch_sess,
     test_browser_checker_start_bao_loi_ro_rang,
-    test_api_checker_song_khi_html_co_ask_meta_ai,
+    test_api_checker_khong_ket_luan_song_khi_chi_co_chu_chat,
     test_api_checker_chet_khi_bi_day_ve_dang_nhap,
     test_api_checker_chet_khi_html_hien_sign_in,
     test_api_checker_khong_ro_khi_html_la,
     test_api_checker_khong_ro_khi_loi_mang,
     test_api_checker_chet_khi_khong_co_hatch_sess,
     test_check_and_cache_dung_trinh_duyet_khi_yeu_cau_nhanh_khong_ro,
-    test_check_and_cache_khong_dung_trinh_duyet_khi_yeu_cau_nhanh_ket_luan_duoc,
+    test_check_and_cache_mo_trinh_duyet_khi_yeu_cau_nhanh_thay_o_chat,
+    test_check_and_cache_van_mo_trinh_duyet_khi_yeu_cau_nhanh_bao_chet,
     test_kiem_tra_mot_mail_tra_ve_none_khi_ket,
     test_check_slice_thay_cap_moi_khi_mot_mail_ket,
 ]

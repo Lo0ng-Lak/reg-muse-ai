@@ -365,13 +365,15 @@ def _den_luc_kiem_tra_lai(item):
 
     Chưa kiểm tra, hoặc lần trước chưa rõ: kiểm tra tiếp.
     Còn sống: 7 ngày mới kiểm lại.
-    Die: không kiểm tra lại. Die thì đăng nhập lấy cookie mới.
+    Die đã mở trình duyệt và thấy màn đăng nhập: không kiểm tra
+    lại. Die từ lần kiểm tra cũ (chưa mở trang): kiểm tra lại,
+    vì xuất đang loại những tài khoản này trong khi phiên còn.
     Hết cứu: không kiểm tra, không đăng nhập lại.
     """
     health = item.get("health")
     checked_at = item.get("health_checked_at")
     if health == cookie_health.STATUS_DEAD:
-        return False
+        return item.get("health_nguon") != "trinh-duyet"
     if health == cookie_health.STATUS_HOPELESS:
         return False
     if health == cookie_health.STATUS_ALIVE:
@@ -567,7 +569,7 @@ class CookieWeb:
         thread.start()
         return job["id"]
 
-    def start_check_all(self, emails):
+    def start_check_all(self, emails, mo_trang=False):
         """Tạo một job kiểm tra sống/chết cho các email (chạy nền).
 
         Đang có job kiểm tra chạy thì trả về job đó thay vì xếp
@@ -586,6 +588,11 @@ class CookieWeb:
         # kiểm tra lại một lần nữa khi lượt này xong. Lượt kiểm
         # tra lại thì không xếp thêm lượt nữa.
         job["kiem_tra_lai"] = True
+        # mo_trang: bấm "Kiểm tra tất cả" thì mở muse.ai từng
+        # cookie. Không được lấy nhãn Die/Còn sống cũ rồi báo
+        # xong — 2.000 tài khoản xong trong vài giây là đang
+        # đếm cache, không phải đang kiểm tra.
+        job["mo_trang"] = bool(mo_trang)
         thread = threading.Thread(
             target=self._run_check_job,
             args=(job,),
@@ -725,13 +732,13 @@ class CookieWeb:
         """Một job: kiểm tra sống/chết — chia mail cho nhiều luồng
         song song, mỗi luồng một trình duyệt headless riêng.
 
-        Mỗi luồng thử yêu cầu nhanh (ApiChecker) trước: kết luận
-        được sống/chết thì khỏi mở trình duyệt; không kết luận
-        được thì qua trình duyệt như trước. Mở thử một trình
-        duyệt trước: không mở được thì dừng ngay (báo rõ lý do),
-        không chạy cả nghìn lần vô ích. Xong lượt kiểm tra,
-        cookie nào đã chết thì tự động đăng nhập lại lấy cookie
-        mới (yêu cầu 2026-11-17).
+        Mỗi luồng mở trình duyệt, gắn cookie, vào muse.ai.
+        Còn sống chỉ khi đã vào giao diện và không còn màn
+        đăng nhập. Mở thử một trình duyệt trước: không mở
+        được thì dừng ngay (báo rõ lý do), không chạy cả
+        nghìn lần vô ích. Xong lượt kiểm tra, cookie nào đã
+        chết thì tự động đăng nhập lại lấy cookie mới
+        (yêu cầu 2026-11-17).
         """
         factory = checker_factory or cookie_health.BrowserChecker
         fast_factory = fast_factory or cookie_health.ApiChecker
@@ -879,10 +886,9 @@ class CookieWeb:
         """Một luồng kiểm tra: một luồng chủ giữ trình duyệt, kiểm
         tra lần lượt từng mail trong phần của mình.
 
-        Mỗi mail thử yêu cầu nhanh trước (một GET, không mở
-        trang): kết luận được thì khỏi mở trình duyệt; yêu cầu
-        nhanh không mở được (thiếu Playwright...) thì cả luồng
-        chỉ dùng trình duyệt. start/check/close chỉ chạy trên
+        Mỗi mail được kiểm tra bằng trình duyệt: gắn cookie,
+        mở muse.ai. Còn sống chỉ khi đã vào giao diện và không
+        còn màn đăng nhập. start/check/close chỉ chạy trên
         luồng chủ — Playwright sync không cho gọi từ luồng khác
         (lỗi 'Cannot switch to a different thread'). Luồng này
         chỉ gửi lệnh và chờ. Một mail kẹt quá
@@ -915,41 +921,53 @@ class CookieWeb:
                     fresh = cookie_health.load_health_cache().get(
                         (email or "").strip().lower()
                     ) or {}
-                    if (
-                        fresh.get("status") == cookie_health.STATUS_ALIVE
-                        and _checked_recently(
-                            fresh.get("checked_at"), CHECK_ALIVE_HOURS
-                        )
-                    ):
-                        with lock:
-                            counts["song"] += 1
-                            job["done"] = sum(counts.values())
-                            job["log"].append(
-                                f"{email}: Còn sống (vừa đăng nhập "
-                                "Muse từ Meta, chưa cần kiểm tra)."
+                    # Chỉ vòng nền mới được bỏ qua nhãn cũ.
+                    # Bấm Kiểm tra tất cả thì luôn mở trang.
+                    if not job.get("mo_trang"):
+                        if (
+                            fresh.get("status")
+                            == cookie_health.STATUS_ALIVE
+                            and _checked_recently(
+                                fresh.get("checked_at"),
+                                CHECK_ALIVE_HOURS,
                             )
-                            job["log"] = job["log"][-MAX_LOG_LINES:]
-                        continue
-                    if fresh.get("status") == cookie_health.STATUS_DEAD:
-                        with lock:
-                            counts["chet"] += 1
-                            job["done"] = sum(counts.values())
-                            job["log"].append(
-                                f"{email}: Die — không kiểm tra lại. "
-                                "Đăng nhập để lấy cookie mới."
-                            )
-                            job["log"] = job["log"][-MAX_LOG_LINES:]
-                        continue
-                    if fresh.get("status") == cookie_health.STATUS_HOPELESS:
-                        with lock:
-                            counts["chet"] += 1
-                            job["done"] = sum(counts.values())
-                            job["log"].append(
-                                f"{email}: Hết cứu — "
-                                f"{fresh.get('detail') or 'không đăng nhập lại nữa'}."
-                            )
-                            job["log"] = job["log"][-MAX_LOG_LINES:]
-                        continue
+                        ):
+                            with lock:
+                                counts["song"] += 1
+                                job["done"] = sum(counts.values())
+                                job["log"].append(
+                                    f"{email}: Còn sống (đã kiểm tra "
+                                    "trong 7 ngày, chưa cần mở lại)."
+                                )
+                                job["log"] = job["log"][-MAX_LOG_LINES:]
+                            continue
+                        if (
+                            fresh.get("status")
+                            == cookie_health.STATUS_DEAD
+                            and fresh.get("nguon") == "trinh-duyet"
+                        ):
+                            with lock:
+                                counts["chet"] += 1
+                                job["done"] = sum(counts.values())
+                                job["log"].append(
+                                    f"{email}: Die — đã mở muse.ai, "
+                                    "vẫn còn màn đăng nhập."
+                                )
+                                job["log"] = job["log"][-MAX_LOG_LINES:]
+                            continue
+                        if (
+                            fresh.get("status")
+                            == cookie_health.STATUS_HOPELESS
+                        ):
+                            with lock:
+                                counts["chet"] += 1
+                                job["done"] = sum(counts.values())
+                                job["log"].append(
+                                    f"{email}: Hết cứu — "
+                                    f"{fresh.get('detail') or 'không đăng nhập lại nữa'}."
+                                )
+                                job["log"] = job["log"][-MAX_LOG_LINES:]
+                            continue
                     if not cookie:
                         with lock:
                             job["log"].append(
@@ -981,6 +999,23 @@ class CookieWeb:
                             return
                         continue
                     status = entry["status"]
+                    if (
+                        fresh.get("status")
+                        == cookie_health.STATUS_HOPELESS
+                        and status == cookie_health.STATUS_DEAD
+                    ):
+                        cookie_health.ghi_het_cuu(
+                            email,
+                            fresh.get("detail")
+                            or entry.get("detail")
+                            or "hết cứu",
+                        )
+                        status = cookie_health.STATUS_DEAD
+                        entry = dict(entry)
+                        entry["detail"] = (
+                            "đã mở muse.ai, vẫn hết cứu — "
+                            + (fresh.get("detail") or "không đăng nhập lại")
+                        )
                 except Exception as error:
                     with lock:
                         counts["khong-ro"] += 1
@@ -991,7 +1026,11 @@ class CookieWeb:
                     continue
                 with lock:
                     counts[status] += 1
-                    if status == cookie_health.STATUS_DEAD:
+                    if (
+                        status == cookie_health.STATUS_DEAD
+                        and fresh.get("status")
+                        != cookie_health.STATUS_HOPELESS
+                    ):
                         dead.append(email)
                     elif status == cookie_health.STATUS_UNKNOWN:
                         unclear.append(email)
@@ -1386,7 +1425,9 @@ class CookieWebHandler(BaseHTTPRequestHandler):
                         {"error": "không có tài khoản nào có cookie"}, 400
                     )
                     return
-                job_id = self.web.start_check_all(emails)
+                job_id = self.web.start_check_all(
+                    emails, mo_trang=(scope == "all")
+                )
                 self._send_json(
                     {"job_id": job_id, "count": len(emails)}, 202
                 )
