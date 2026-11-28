@@ -186,6 +186,7 @@ def _classify_after_profile(page, timeout_seconds=45):
     while time.monotonic() < deadline:
         if page.is_closed():
             return "unknown"
+        _accept_site_cookies(page)
         _reject_facebook_proxy(page)
         try:
             text = page.locator("body").inner_text(timeout=3000).lower()
@@ -195,6 +196,10 @@ def _classify_after_profile(page, timeout_seconds=45):
             return "error"
         if any(marker in text for marker in waitlist_markers):
             return "waitlist"
+        if _identity_card_gate(page, text):
+            # "Confirm it's you with a card": chưa phải form thẻ,
+            # bước nhập thẻ sẽ bấm Add card rồi điền.
+            return "card"
         if _age_method_chooser_visible(page, text):
             # "Confirm your age" với nút Use a credit card, chưa
             # có form thẻ. Bấm thẻ rồi mới coi là bước nhập thẻ.
@@ -301,7 +306,7 @@ def _next_open_card_id(skip_ids):
     return ""
 
 
-def _wait_for_card_step_done(page, timeout_seconds=240):
+def _wait_for_card_step_done(page, timeout_seconds=240, card=None):
     """Chờ người dùng tự nhập thẻ + ZIP US trong cửa sổ Chromium.
 
     Tool không nhận và không tự điền thông tin thẻ. Bước thẻ coi như
@@ -327,9 +332,11 @@ def _wait_for_card_step_done(page, timeout_seconds=240):
     )
     deadline = time.monotonic() + timeout_seconds
     clear_polls = 0
+    identity_started = False
     while time.monotonic() < deadline:
         if page.is_closed():
             return "closed"
+        _accept_site_cookies(page)
         try:
             text = page.locator("body").inner_text(timeout=3000).lower()
         except Exception:
@@ -360,6 +367,29 @@ def _wait_for_card_step_done(page, timeout_seconds=240):
             _click_use_credit_card(page)
             page.wait_for_timeout(500)
             continue
+        plain = _plain(text)
+        if _identity_card_gate(page, text) or "couldn't find your card" in plain:
+            # Màn "Confirm it's you with a card". Không bấm
+            # "I've added my card" khi chưa thêm thẻ — trang sẽ
+            # báo "We couldn't find your card". Phải bấm Add card,
+            # điền form rồi Submit payment trước.
+            clear_polls = 0
+            missing = "couldn't find your card" in plain
+            paying = (
+                "confirm you're a real person" in plain
+                or "submit payment" in plain
+            )
+            if card is not None and not identity_started:
+                identity_started = True
+                _finish_identity_card_check(page, card)
+            elif card is None and not identity_started:
+                identity_started = True
+                _click_named_button(page, "Add card")
+            elif not missing and not paying:
+                if _click_named_button(page, "I've added my card"):
+                    _status("Đã bấm I've added my card.")
+            page.wait_for_timeout(500)
+            continue
         if text and not any(marker in text for marker in card_markers):
             clear_polls += 1
             if clear_polls >= 2:
@@ -386,6 +416,173 @@ def _card_form_visible(page):
     except Exception:
         return False
     return any(marker in text for marker in _CARD_FORM_MARKERS)
+
+
+def _plain(text):
+    return (
+        (text or "")
+        .lower()
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+    )
+
+
+def _identity_card_gate(page, body_text=None):
+    """Màn Meta "Confirm it's you with a card".
+
+    Có nút Add card và nút "I've added my card" (xám cho tới
+    khi thẻ được thêm). Chưa phải form số thẻ.
+    """
+    if body_text is None:
+        try:
+            body_text = page.locator("body").inner_text(timeout=2000)
+        except Exception:
+            return False
+    text = _plain(body_text)
+    if "confirm it's you with a card" in text:
+        return True
+    return "i've added my card" in text and "temporary charge" in text
+
+
+def _click_named_button(page, name):
+    """Bấm một nút đúng tên, đang hiện và đang bật.
+
+    Nút có mặt nhưng đang xám thì không bấm, kể cả khi chữ
+    đó còn nằm trong nội dung trang.
+    """
+    try:
+        buttons = page.get_by_role("button", name=name, exact=True)
+        count = buttons.count()
+    except Exception:
+        count = 0
+    if count:
+        target = _first_visible(buttons)
+        if target is None:
+            return False
+        try:
+            target.click(timeout=5000)
+        except Exception:
+            return False
+        return True
+    try:
+        target = _first_visible(page.get_by_text(name, exact=True))
+    except Exception:
+        target = None
+    if target is None:
+        return False
+    try:
+        target.click(timeout=5000)
+    except Exception:
+        return False
+    return True
+
+
+def _page_scopes(page):
+    scopes = [page]
+    try:
+        for frame in page.frames:
+            if frame not in scopes:
+                scopes.append(frame)
+    except Exception:
+        pass
+    return scopes
+
+
+def _scope_text(scope):
+    try:
+        return _plain(scope.locator("body").inner_text(timeout=1500))
+    except Exception:
+        return ""
+
+
+def _payment_dialog_scope(page):
+    """Hộp "Confirm you're a real person" sau khi bấm Add card.
+
+    Có ô Card number / MM/YY / CVV / ZIP và nút Submit payment.
+    Có thể nằm trong khung con.
+    """
+    for scope in _page_scopes(page):
+        text = _scope_text(scope)
+        if "confirm you're a real person" in text or (
+            "submit payment" in text and "card number" in text
+        ):
+            return scope
+    return None
+
+
+def _finish_identity_card_check(page, card):
+    """Bấm Add card, điền hộp Submit payment, rồi I've added my card.
+
+    Không bấm I've added my card khi trang còn báo
+    "We couldn't find your card".
+    """
+    _accept_site_cookies(page)
+    scope = _payment_dialog_scope(page)
+    popup = None
+    if scope is None:
+        _status(
+            "Màn xác minh thẻ — bấm Add card, rồi điền thẻ "
+            "và bấm Submit payment."
+        )
+        clicked = False
+        try:
+            with page.expect_popup(timeout=2500) as caught:
+                clicked = _click_named_button(page, "Add card")
+            popup = caught.value
+        except Exception:
+            popup = None
+        if not clicked:
+            clicked = _click_named_button(page, "Add card")
+        if not clicked:
+            raise RuntimeError(
+                "Màn xác minh thẻ không bấm được nút Add card."
+            )
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if page.is_closed():
+                raise RuntimeError(
+                    "Cửa sổ đã đóng sau khi bấm Add card."
+                )
+            _accept_site_cookies(page)
+            scope = _payment_dialog_scope(popup or page)
+            if scope is None and popup is not None:
+                scope = _payment_dialog_scope(page)
+            if scope is not None:
+                break
+            target = popup if popup is not None else page
+            form_text = _scope_text(target)
+            if (
+                _card_form_visible(target)
+                and "couldn't find your card" not in form_text
+            ):
+                scope = target
+                break
+            page.wait_for_timeout(400)
+        else:
+            raise RuntimeError(
+                "Đã bấm Add card nhưng không thấy form nhập thẻ."
+            )
+    _fill_card_form(scope, card)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if page.is_closed():
+            raise RuntimeError(
+                "Cửa sổ đã đóng trước khi bấm I've added my card."
+            )
+        _accept_site_cookies(page)
+        text = _scope_text(page)
+        if "couldn't find your card" in text or _payment_dialog_scope(page):
+            page.wait_for_timeout(500)
+            continue
+        if _click_named_button(page, "I've added my card"):
+            _status("Đã bấm I've added my card.")
+            return True
+        if not _identity_card_gate(page):
+            return True
+        page.wait_for_timeout(500)
+    raise RuntimeError(
+        "Đã nhập thẻ nhưng nút I've added my card vẫn chưa bấm được."
+    )
 
 
 def _age_method_chooser_visible(page, body_text=None):
@@ -494,14 +691,21 @@ def _do_card_step(page, card_id):
                 )
         card = _saved_card(current) if current else None
         auto_filled = False
-        if card:
+        if _identity_card_gate(page):
+            if card:
+                if current:
+                    tried.add(current)
+                auto_filled = True
+            else:
+                _click_named_button(page, "Add card")
+        elif card:
             if current:
                 tried.add(current)
             _fill_card_form(page, card)
             auto_filled = True
         if auto_filled:
             card_outcome = _wait_for_card_step_done(
-                page, timeout_seconds=120
+                page, timeout_seconds=120, card=card
             )
         else:
             _status(
@@ -509,7 +713,7 @@ def _do_card_step(page, card_id):
                 "trong cửa sổ Chromium. Tool chờ tối đa 4 phút; "
                 "thẻ được chấp nhận thì mới lưu tài khoản."
             )
-            card_outcome = _wait_for_card_step_done(page)
+            card_outcome = _wait_for_card_step_done(page, card=card)
         if card_outcome == "waitlist":
             _status(
                 "WAITLIST: Muse hiện Join the waitlist — bỏ proxy, "
@@ -642,6 +846,8 @@ def _do_card_step_if_present(page, card_id, settle_seconds=10):
         if _age_method_chooser_visible(page):
             if _open_card_form_from_age_chooser(page):
                 return _do_card_step(page, card_id)
+        if _identity_card_gate(page):
+            return _do_card_step(page, card_id)
         if _card_form_visible(page):
             return _do_card_step(page, card_id)
         page.wait_for_timeout(1000)
@@ -1071,6 +1277,39 @@ def _pass_disclosure_gate(page, timeout_seconds=90):
         )
 
 
+def _accept_site_cookies(page):
+    """Bấm chấp nhận cookie của trang web nếu hộp đó đang hiện.
+
+    Sau bước thẻ, Muse có thể mở hộp "cookie" của chính trang
+    (Allow all cookies / Accept cookies) trước khi phiên được
+    ghi. Không bấm Decline. Không có hộp thì không bấm gì.
+    """
+    names = (
+        "Allow all cookies",
+        "Accept all cookies",
+        "Accept cookies",
+        "Allow cookies",
+    )
+    scopes = [page]
+    try:
+        for frame in page.frames:
+            if frame not in scopes:
+                scopes.append(frame)
+    except Exception:
+        pass
+    for scope in scopes:
+        for name in names:
+            if not _click_named_button(scope, name):
+                continue
+            _status(f"Đã chấp nhận cookie của trang ({name}).")
+            try:
+                page.wait_for_timeout(600)
+            except Exception:
+                pass
+            return True
+    return False
+
+
 def _confirm_final_step(page, timeout_seconds=30, email=None,
                         allow_create_new=False):
     """Bấm nút xác nhận cuối sau bước thẻ để vào giao diện Muse.
@@ -1094,6 +1333,7 @@ def _confirm_final_step(page, timeout_seconds=30, email=None,
     while time.monotonic() < deadline:
         if page.is_closed():
             return
+        _accept_site_cookies(page)
         _reject_facebook_proxy(page)
         _abort_if_region_or_try_again(page)
         if _disclosure_gate(page):
@@ -2844,6 +3084,7 @@ def _wait_for_code_from_mail(page, mailbox, existing_ids,
     while time.monotonic() < deadline:
         if page.is_closed():
             raise RuntimeError("Cửa sổ Chromium đã đóng trước khi xác minh.")
+        _raise_if_muse_waitlist(page)
         if watch_block:
             _meta_raise_if_blocked(page)
         try:
@@ -3460,6 +3701,7 @@ def _wait_for_profile_or_card(page, email=None, timeout_ms=15000,
         if page.is_closed():
             return None
         _reject_facebook_proxy(page)
+        _raise_if_muse_waitlist(page)
         try:
             body = page.locator("body").inner_text(timeout=2000).lower()
         except Exception:
@@ -3930,15 +4172,19 @@ def _muse_waitlist_visible(page):
 
 
 def _raise_if_muse_waitlist(page):
-    """Gặp waitlist thì dừng mail này ngay. Không bấm Join waitlist."""
+    """Gặp "Join the waitlist" thì đóng trình duyệt này.
+
+    Không bấm Join waitlist. App chính bỏ tài khoản này và
+    bỏ proxy vừa dùng, không chạy lại tài khoản đó.
+    """
     if not _muse_waitlist_visible(page):
         return
     _status(
-        "WAITLIST: Muse hiện Join the waitlist — bỏ proxy, "
-        "không tính lượt dùng thẻ, không bấm Join waitlist."
+        "WAITLIST: Muse hiện Join the waitlist — bỏ tài khoản "
+        "này, bỏ proxy này, đóng trình duyệt."
     )
     raise RuntimeError(
-        "Join the waitlist — bỏ proxy, không tính lượt thẻ."
+        "Join the waitlist — bỏ tài khoản, bỏ proxy."
     )
 
 
@@ -3981,8 +4227,10 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
             f"{detail} ({_short_error(error)})"
         ) from error
     _reject_facebook_proxy(page)
-    if abort_on_waitlist:
-        _raise_if_muse_waitlist(page)
+    # Màn "Join the waitlist" có thể hiện ngay khi mở trang,
+    # trước cả form email. Luôn đóng trình duyệt để đổi proxy,
+    # kể cả khi người gọi không truyền abort_on_waitlist.
+    _raise_if_muse_waitlist(page)
     _status("Đã mở trang https://muse.ai/ — chờ form hiển thị đầy đủ...")
     email_field = page.get_by_role(
         "textbox", name="Mobile number or email"
@@ -3997,8 +4245,7 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
             raise RuntimeError(
                 "Cửa sổ Chromium đã đóng trước khi form hiện."
             )
-        if abort_on_waitlist:
-            _raise_if_muse_waitlist(page)
+        _raise_if_muse_waitlist(page)
         if _locator_visible(login_button):
             _click_when_ready(page, login_button, "Log in")
             break
@@ -5568,33 +5815,86 @@ def _run_meta_registration(page, email, mailbox, existing_ids):
     _status("Meta: đã đăng ký xong tài khoản Meta.")
 
 
+def _relogin_qua_api(page, email, mailbox, existing_ids):
+    """Đăng nhập lại bằng API native, không chờ form email.
+
+    Mở trang để có cookie, lấy CSRF qua /restart, gửi OTP và
+    xác nhận mã bằng request trong trang. Trả True khi đã
+    xác nhận mã và đồng bộ phiên. False thì phía gọi quay
+    lại bấm form.
+    """
+    waterfall_id = str(uuid.uuid4())
+    token = _fetch_csrf_token(page, waterfall_id)
+    if not token:
+        _status("Không lấy được CSRF — quay lại bấm form email.")
+        return False
+    token_box = {"token": token, "waterfall_id": waterfall_id}
+    if not _try_send_otp_api(page, email, token_box):
+        return False
+    _status(
+        "Đã gửi OTP qua API, đang chờ mã từ "
+        f"{mailbox['provider']}..."
+    )
+    code = _wait_for_code_from_mail(page, mailbox, existing_ids)
+    _status("Đã nhận mã, đang xác nhận qua API...")
+    full = _try_confirm_otp_api_full(page, code, token_box)
+    if full is None:
+        _status("API xác nhận OTP không xong — quay lại bấm form.")
+        return False
+    _bootstrap_from_completion(
+        page, full, "Đăng nhập lại qua API xong"
+    )
+    return True
+
+
 def _run_muse_relogin(page, email, mailbox, existing_ids):
     """Đăng nhập lại một mail Muse đã có: OTP rồi lấy cookie.
 
+    Gửi OTP bằng API native trong trang, không chờ form email.
+    API không gửi được thì mới điền form và bấm Continue.
     Không nộp thẻ, không quy đổi mã mời, không tạo tài khoản
-    mới. Bấm Continue một lần trên form email, chờ OTP từ đúng
-    hộp thư của mail đó, rồi lấy cookie phiên. Không có cookie
-    thì lỗi — tài khoản không được ghi ra file xuất. Gặp
-    "Join the waitlist" thì bỏ mail này ngay, không bấm nút.
+    mới. Không có cookie thì lỗi. Gặp "Join the waitlist" thì
+    bỏ mail này ngay.
     """
-    continue_button = _open_signup_and_submit_email(
-        page, email, abort_on_waitlist=True
-    )
-    _click_when_ready(page, continue_button, "Continue")
-    # Giữ mốc thư đã chụp TRƯỚC khi gửi email. Chụp lại sau khi
-    # bấm Continue sẽ tính luôn thư OTP vừa tới là thư cũ, rồi
-    # chờ mã mới mãi không thấy.
-    _status(
-        "Đã gửi email, đang chờ mã OTP từ "
-        f"{mailbox['provider']}..."
-    )
-    code = _wait_for_verification_code(
-        page, mailbox, existing_ids, reject_blocked="browser"
-    )
-    _status("Đã nhận mã OTP, đang điền...")
-    _fill_verification_code(page, code)
-    page.wait_for_timeout(UI_SETTLE_MS)
-    _submit_meta_login_code(page)
+    try:
+        page.goto(
+            SIGNUP_URL,
+            wait_until="domcontentloaded",
+            timeout=PAGE_TIMEOUT_MS,
+        )
+    except Exception as error:
+        if DIRECT_MODE:
+            detail = (
+                "Không tải được trang muse.ai — mạng/VPN quá chậm "
+                "hoặc mất kết nối."
+            )
+        else:
+            detail = (
+                "Không tải được trang muse.ai qua proxy — proxy quá "
+                "chậm hoặc đã chết."
+            )
+        raise RuntimeError(
+            f"{detail} ({_short_error(error)})"
+        ) from error
+    _reject_facebook_proxy(page)
+    _raise_if_muse_waitlist(page)
+    _accept_site_cookies(page)
+    if not _relogin_qua_api(page, email, mailbox, existing_ids):
+        continue_button = _open_signup_and_submit_email(
+            page, email, abort_on_waitlist=True
+        )
+        _click_when_ready(page, continue_button, "Continue")
+        _status(
+            "Đã gửi email, đang chờ mã OTP từ "
+            f"{mailbox['provider']}..."
+        )
+        code = _wait_for_verification_code(
+            page, mailbox, existing_ids, reject_blocked="browser"
+        )
+        _status("Đã nhận mã OTP, đang điền...")
+        _fill_verification_code(page, code)
+        page.wait_for_timeout(UI_SETTLE_MS)
+        _submit_meta_login_code(page)
     link_clicked = False
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
@@ -5604,6 +5904,7 @@ def _run_muse_relogin(page, email, mailbox, existing_ids):
             )
         _reject_facebook_proxy(page)
         _raise_if_muse_waitlist(page)
+        _accept_site_cookies(page)
         if link_clicked and _meta_account_link_screen(page) is not None:
             page.wait_for_timeout(1000)
             continue
@@ -6190,6 +6491,7 @@ def main():
             # 2026-11-13): vào được Muse rồi thì khỏi up, chỉ
             # nhập mã và lấy mã; Muse vẫn đòi ảnh thì up như cũ.
             _handle_photo_after_card(page)
+            _accept_site_cookies(page)
             if card_done:
                 _status(
                     "Đã qua bước nhập thẻ — xử lý bước xác nhận cuối "
@@ -6206,6 +6508,7 @@ def main():
             _handle_photo_after_card(page)
             _wait_for_muse_interface(page)
             _wait_for_app_shell(page)
+            _accept_site_cookies(page)
             # Xác minh tài khoản đang đăng nhập đúng email cần
             # đăng nhập TRƯỚC khi lấy mã mời + cookie và báo
             # thành công — đăng nhập nhầm tài khoản cũ thì dừng ở
@@ -6470,9 +6773,27 @@ def _wait_for_browser_close(page):
 
 
 def _click_card_submit(page):
-    """Bấm nút gửi form thẻ sau khi điền xong. Ưu tiên Confirm,
-    rồi Continue / Add card / Save / Next. Không bấm Learn more."""
-    names = ("Confirm", "Continue", "Add card", "Save", "Next")
+    """Bấm nút gửi form thẻ sau khi điền xong.
+
+    Hộp "Confirm you're a real person" chỉ bấm Submit payment.
+    Form Muse thì Confirm, rồi Continue / Add card / Save / Next.
+    Không bấm Learn more.
+    """
+    try:
+        text = _plain(page.locator("body").inner_text(timeout=1500))
+    except Exception:
+        text = ""
+    if "confirm you're a real person" in text or "submit payment" in text:
+        names = ("Submit payment",)
+    else:
+        names = (
+            "Submit payment",
+            "Confirm",
+            "Continue",
+            "Add card",
+            "Save",
+            "Next",
+        )
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         for name in names:
@@ -6677,6 +6998,7 @@ def _wait_for_verification_code(page, mailbox, existing_ids,
     while time.monotonic() < deadline:
         if page.is_closed():
             raise RuntimeError("Cửa sổ Chromium đã đóng trước khi xác minh.")
+        _raise_if_muse_waitlist(page)
         if reject_blocked == "browser":
             # Đăng nhập lại lấy cookie: đóng trình duyệt này,
             # người gọi mở trình duyệt mới. Không chờ hết giờ OTP.

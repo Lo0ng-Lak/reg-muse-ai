@@ -920,6 +920,16 @@ class Coordinator:
                         self.events.put(
                             ("log", f"[{display}/{label_total}] Đã dừng theo yêu cầu.")
                         )
+                    elif waitlisted:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] ✘ Bỏ tài khoản "
+                                f"{address} vì Join the waitlist — "
+                                "bỏ luôn proxy này, không chạy lại "
+                                "tài khoản này.",
+                            )
+                        )
                     else:
                         self.events.put(
                             (
@@ -1313,7 +1323,7 @@ class Coordinator:
                 )
                 card = card_holder["card"]
                 if not load_failed:
-                    # Đăng nhập Muse luôn mở meta.ai: mở được thì
+                    # Đăng nhập Muse luôn mở muse.ai: mở được thì
                     # proxy còn tốt — xoá strike cũ, strike chỉ
                     # tính các lần hỏng LIÊN TIẾP.
                     rotation.clear_load_fail_strikes(line)
@@ -1434,12 +1444,23 @@ class Coordinator:
                 else:
                     with shared_lock:
                         shared["fail"] += 1
-                        # Đăng nhập thất bại: xoá dấu đang-đăng-nhập
-                        # để lượt sau lấy lại mail này được ngay.
                         try:
-                            storage._clear_meta_login_mark(
-                                settings.meta_excel_path, address
-                            )
+                            if waitlisted and not settings.direct:
+                                # Join the waitlist: bỏ hẳn tài khoản
+                                # này. Cột Muse khác trống nên lượt
+                                # sau không lấy lại mail này.
+                                storage._set_meta_muse_cell(
+                                    settings.meta_excel_path,
+                                    address,
+                                    "Bỏ — Join the waitlist",
+                                )
+                            else:
+                                # Đăng nhập thất bại vì lý do khác:
+                                # xoá dấu đang-đăng-nhập để lượt sau
+                                # lấy lại mail này được ngay.
+                                storage._clear_meta_login_mark(
+                                    settings.meta_excel_path, address
+                                )
                         except RuntimeError as error:
                             self.events.put(
                                 ("log", f"[{display}/{label_total}] {error}")
@@ -1447,6 +1468,16 @@ class Coordinator:
                     if self.stop_event.is_set():
                         self.events.put(
                             ("log", f"[{display}/{label_total}] Đã dừng theo yêu cầu.")
+                        )
+                    elif waitlisted:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] ✘ Bỏ tài khoản "
+                                f"{address} vì Join the waitlist — "
+                                "bỏ luôn proxy này, không đăng nhập "
+                                "lại tài khoản này.",
+                            )
                         )
                     else:
                         self.events.put(

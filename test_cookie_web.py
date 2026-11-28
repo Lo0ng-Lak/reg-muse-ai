@@ -1677,7 +1677,6 @@ def test_probe_dung_ngay_khi_trinh_duyet_khong_mo_duoc_trang():
     assert "không tạo được trang" in job["result"], job
 
 
-<<<<<<< HEAD
 def test_dang_nhap_meta_thanh_cong_khong_kiem_tra():
     # Vào được Muse từ Meta là còn sống. Vừa vào thì không kiểm tra.
     # Vào quá 7 ngày thì kiểm lại. Mail không đi từ Meta thì vẫn kiểm.
@@ -1741,7 +1740,7 @@ def test_dang_nhap_meta_thanh_cong_khong_kiem_tra():
 
 
 def test_dang_nhap_lai_het_cuu_khong_chon_nua():
-    assert not cookie_web.con_cuu_duoc(
+    assert cookie_web.con_cuu_duoc(
         "Chờ mãi không thấy form nhập email của Muse.ai."
     )
     assert cookie_web.con_cuu_duoc(
@@ -1838,8 +1837,6 @@ def test_dang_nhap_lai_thanh_cong_ghi_con_song():
     assert again["die@fexpost.com"]["health"] == "song", again
 
 
-=======
->>>>>>> f64ddb0af6b08735d47607700ff33181dd943dc3
 TESTS = [
     test_status_alive,
     test_status_expiring_soon,

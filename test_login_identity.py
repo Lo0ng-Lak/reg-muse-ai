@@ -74,7 +74,7 @@ class _FakeElement:
         return True
 
     def is_enabled(self):
-        return True
+        return getattr(self, "enabled", True)
 
     def wait_for(self, state=None, timeout=None):
         return None
@@ -1211,6 +1211,104 @@ def test_age_chooser_bam_use_credit_card_roi_nhap_the():
     assert page.fields["card number"].value == "4333333333333333"
 
 
+def test_missing_card_clicks_add_card_not_ive_added():
+    page = _FakePage(None, "https://muse.ai/", state="card")
+    page.body_text = (
+        "Confirm it's you with a card\n"
+        "We couldn't find your card\n"
+        "Select Add card to add a credit or debit card.\n"
+        "Add card\n"
+        "I've added my card"
+    )
+    page.buttons.append(_FakeElement(page, "button", name="Add card"))
+    page.buttons.append(
+        _FakeElement(page, "button", name="I've added my card")
+    )
+    assert (
+        browser_helper._wait_for_card_step_done(page, timeout_seconds=1)
+        == "timeout"
+    )
+    assert "Add card" in page.clicked, page.clicked
+    assert "I've added my card" not in page.clicked, page.clicked
+
+
+def test_real_person_dialog_clicks_submit_payment():
+    page = _FakePage(None, "https://muse.ai/", state="card")
+    page.body_text = (
+        "Confirm you're a real person\n"
+        "Your card number is encrypted and secure.\n"
+        "Submit payment"
+    )
+    page.buttons.append(_FakeElement(page, "button", name="Add card"))
+    page.buttons.append(
+        _FakeElement(page, "button", name="Submit payment")
+    )
+    assert browser_helper._click_card_submit(page) is True
+    assert page.clicked == ["Submit payment"], page.clicked
+
+
+def test_identity_card_screen_is_not_finished():
+    page = _FakePage(None, "https://muse.ai/", state="card")
+    page.body_text = (
+        "Confirm it's you with a card\n"
+        "To finish this check, add a credit or debit card. "
+        "The next screen explains the small temporary charge "
+        "we use to verify the card.\n"
+        "Add card\n"
+        "I've added my card"
+    )
+    page.buttons.append(_FakeElement(page, "button", name="Add card"))
+    added = _FakeElement(page, "button", name="I've added my card")
+    added.enabled = False
+    page.buttons.append(added)
+    assert browser_helper._identity_card_gate(page) is True
+    assert (
+        browser_helper._wait_for_card_step_done(page, timeout_seconds=1)
+        == "timeout"
+    )
+    assert "I've added my card" not in page.clicked, page.clicked
+
+
+def test_meta_cookie_dialog_clicks_allow_all():
+    page = _FakePage(None, "https://muse.ai/", state="card")
+    page.body_text = (
+        "Allow the use of cookies from Meta?\n"
+        "Decline optional cookies\n"
+        "Allow all cookies"
+    )
+    page.buttons.append(
+        _FakeElement(page, "button", name="Decline optional cookies")
+    )
+    page.buttons.append(
+        _FakeElement(page, "button", name="Allow all cookies")
+    )
+    assert browser_helper._accept_site_cookies(page) is True
+    assert page.clicked == ["Allow all cookies"], page.clicked
+
+
+def test_accept_site_cookies_clicks_allow_all():
+    page = _FakePage(None, "https://muse.ai/", state="card")
+    page.body_text = (
+        "We use cookies\nAllow all cookies\nDecline optional cookies"
+    )
+    page.buttons.append(
+        _FakeElement(page, "button", name="Allow all cookies")
+    )
+    page.buttons.append(
+        _FakeElement(page, "button", name="Decline optional cookies")
+    )
+    assert browser_helper._accept_site_cookies(page) is True
+    assert page.clicked == ["Allow all cookies"], page.clicked
+
+
+def test_accept_site_cookies_does_nothing_without_banner():
+    page = _FakePage(None, "https://muse.ai/", state="card")
+    page.body_text = "Enter your card number"
+    page.buttons.append(_FakeElement(page, "button", name="Continue"))
+    assert browser_helper._accept_site_cookies(page) is False
+    assert page.clicked == [], page.clicked
+
+
 def test_relogin_waitlist_drops_account_without_clicking():
     # muse.ai/access "Join the waitlist": bỏ mail, không bấm nút.
     page = _FakePage(_FakeContext(_FakeBrowser()), "https://muse.ai/access")
@@ -1222,7 +1320,7 @@ def test_relogin_waitlist_drops_account_without_clicking():
     page.buttons.append(_FakeElement(page, "button", name="Join waitlist"))
     try:
         browser_helper._open_signup_and_submit_email(
-            page, "muse111@flubai.com", abort_on_waitlist=True
+            page, "muse111@flubai.com"
         )
     except RuntimeError as error:
         assert "waitlist" in str(error).lower(), error
@@ -1451,6 +1549,12 @@ TESTS = [
     test_link_continue_slow_navigation_to_chat_ui_logged_in,
     test_link_continue_to_genuine_chooser_still_stops,
     test_age_chooser_bam_use_credit_card_roi_nhap_the,
+    test_identity_card_screen_is_not_finished,
+    test_missing_card_clicks_add_card_not_ive_added,
+    test_real_person_dialog_clicks_submit_payment,
+    test_meta_cookie_dialog_clicks_allow_all,
+    test_accept_site_cookies_clicks_allow_all,
+    test_accept_site_cookies_does_nothing_without_banner,
     test_relogin_waitlist_drops_account_without_clicking,
     test_too_many_attempts_reloads_and_fills_same_card,
     test_try_again_dialog_drops_proxy_without_counting_card,
