@@ -2858,6 +2858,30 @@ _API_RESTART_JS = """([url, waterfallId]) => {
 }))}"""
 
 
+def _native_auth_url(page, path):
+    """URL API cùng origin với trang đang mở.
+
+    Gọi cứng https://muse.ai khi trang đã chuyển sang
+    www.meta.ai thì fetch bị chặn: TypeError Failed to fetch,
+    không có mã HTTP. Không đứng trên muse.ai/meta.ai thì
+    trả None để phía gọi bỏ API và bấm form.
+    """
+    try:
+        current = page.url or ""
+    except Exception:
+        current = ""
+    parsed = urllib.parse.urlparse(current)
+    host = (parsed.hostname or "").lower()
+    on_site = host == "muse.ai" or host.endswith(".muse.ai") or (
+        host == "meta.ai" or host.endswith(".meta.ai")
+    )
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not on_site:
+        return None
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"{parsed.scheme}://{parsed.netloc}/api/auth/native{path}"
+
+
 def _api_post(page, path, payload, csrf_token=None, waterfall_id=None):
     """Gọi một API native của muse.ai TỪ TRONG trình duyệt.
 
@@ -2872,10 +2896,16 @@ def _api_post(page, path, payload, csrf_token=None, waterfall_id=None):
     phải JSON. Lỗi evaluate (trang đóng, fetch bị chặn) ném
     RuntimeError để phía gọi rơi về luồng DOM.
     """
+    url = _native_auth_url(page, path)
+    if not url:
+        raise RuntimeError(
+            f"Không gọi được API {path} từ trình duyệt "
+            "(trang không ở muse.ai)."
+        )
     try:
         result = page.evaluate(
             _API_FETCH_JS,
-            [NATIVE_AUTH_BASE + path, payload, csrf_token, waterfall_id],
+            [url, payload, csrf_token, waterfall_id],
         )
     except Exception as error:
         raise RuntimeError(
@@ -2901,17 +2931,41 @@ def _fetch_csrf_token(page, waterfall_id=None):
     từ JSON trả về của /restart, không đọc cookie. waterfall_id
     (nếu có) được gửi kèm như trang tự làm.
     """
-    try:
-        result = page.evaluate(
-            _API_RESTART_JS,
-            [NATIVE_AUTH_BASE + "/restart", waterfall_id],
-        )
-    except Exception as error:
+    url = _native_auth_url(page, "/restart")
+    if not url:
+        try:
+            where = page.url or "trống"
+        except Exception:
+            where = "trống"
         _status(
-            "Không gọi được /restart để lấy CSRF token "
-            f"({_short_error(error)})."
+            "Trang không ở muse.ai "
+            f"({where}) — bỏ API, bấm form email."
         )
         return None
+    result = None
+    for attempt in (1, 2):
+        try:
+            result = page.evaluate(
+                _API_RESTART_JS,
+                [url, waterfall_id],
+            )
+            break
+        except Exception as error:
+            # Trang vừa chuyển origin: fetch lần đầu hay chết
+            # với Failed to fetch. Chờ một nhịp rồi gọi lại
+            # đúng origin hiện tại.
+            if attempt == 1:
+                try:
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+                url = _native_auth_url(page, "/restart") or url
+                continue
+            _status(
+                "Không gọi được /restart để lấy CSRF token "
+                f"({_short_error(error)})."
+            )
+            return None
     status = result.get("status", 0) if isinstance(result, dict) else 0
     text = result.get("text", "") if isinstance(result, dict) else ""
     if not 200 <= status < 300:
