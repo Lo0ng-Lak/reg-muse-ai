@@ -1127,6 +1127,7 @@ class CookieWeb:
                     f"không ghi được hộp thư cho {email}: {error}"
                 ) from error
             helper = paths.SRC_DIR / "browser_helper.py"
+            lane = suffix[1:] if suffix.startswith("-") else "1"
             (
                 helper_ok,
                 _burned,
@@ -1138,7 +1139,7 @@ class CookieWeb:
                 _facebook,
                 fail_reason,
             ) = coord._run_helper(
-                helper, email, "Web", 1, relogin=True
+                helper, email, "Web", lane, relogin=True
             )
             if not helper_ok or not cookie:
                 reason = (fail_reason or "").strip() or (
@@ -1590,7 +1591,7 @@ tbody tr:hover td { background:#f8fafc; }
 .job { border:1px solid var(--line); border-radius:10px; padding:11px 13px; margin-bottom:10px; background:#fbfcfd; }
 .job .head { display:flex; justify-content:space-between; gap:8px; }
 .job pre { background:#101828; color:#e6e8eb; border-radius:8px; padding:10px; max-height:220px;
-  overflow:auto; font-size:12.5px; white-space:pre-wrap; margin:10px 0 0; }
+  overflow:auto; overflow-anchor:none; font-size:12.5px; white-space:pre-wrap; margin:10px 0 0; }
 .empty { color:var(--dim); }
 .errorbox { background:var(--red-bg); color:var(--red); border:1px solid #fecdca; border-radius:12px; padding:12px 14px; margin-bottom:14px; font-weight:600; }
 .infobox { background:#eef4ff; color:#175cd3; border:1px solid #b2ccff; border-radius:12px; padding:12px 14px; margin-bottom:14px; font-weight:600; }
@@ -1959,10 +1960,64 @@ async function loadJobs(){
     return;
   }
   card.style.display = "block";
-  document.getElementById("jobs").innerHTML = live.map(j=>
-    "<div class='job'><div class='head'><b>"+esc(j.id)+" — "+(j.kind==="check"?"Kiểm tra":"Đăng nhập lại")+" — "+(j.emails||[]).length+" tài khoản · đã xong "+(j.done||0)+(j.workers?" · "+j.workers+" luồng":"")+"</b><span>"+j.status+"</span></div>" +
-    (j.result? "<div>"+esc(j.result)+"</div>":"") +
-    (j.log && j.log.length? "<pre>"+esc(j.log.slice(-60).join("\\n"))+"</pre>":"") + "</div>").join("");
+  // Giữ nguyên thẻ log. Vẽ lại cả khối mỗi 2 giây thì khung
+  // nhảy lên đầu, không kéo để đọc được.
+  const box = document.getElementById("jobs");
+  const keep = {};
+  live.forEach(function(j){ keep[j.id] = true; });
+  Array.from(box.querySelectorAll(".job[data-job]")).forEach(function(el){
+    if (!keep[el.getAttribute("data-job")]) el.remove();
+  });
+  let after = null;
+  live.forEach(function(j){
+    let el = box.querySelector(".job[data-job='"+j.id+"']");
+    const title = j.id+" — "+(j.kind==="check"?"Kiểm tra":"Đăng nhập lại")+" — "+(j.emails||[]).length+" tài khoản · đã xong "+(j.done||0)+(j.workers?" · "+j.workers+" luồng":"");
+    const logText = (j.log && j.log.length) ? j.log.slice(-60).join("\\n") : "";
+    if (!el){
+      el = document.createElement("div");
+      el.className = "job";
+      el.setAttribute("data-job", j.id);
+      el.innerHTML = "<div class='head'><b></b><span></span></div>";
+    }
+    const slot = after ? after.nextElementSibling : box.firstElementChild;
+    if (el !== slot){
+      if (after) after.insertAdjacentElement("afterend", el);
+      else box.insertBefore(el, box.firstChild);
+    }
+    after = el;
+    el.querySelector("b").textContent = title;
+    el.querySelector(".head span").textContent = j.status || "";
+    let note = el.querySelector(".job-result");
+    if (j.result){
+      if (!note){
+        note = document.createElement("div");
+        note.className = "job-result";
+        el.querySelector(".head").insertAdjacentElement("afterend", note);
+      }
+      note.textContent = j.result;
+    } else if (note) note.remove();
+    let pre = el.querySelector("pre");
+    if (!logText){
+      if (pre) pre.remove();
+      return;
+    }
+    if (!pre){
+      pre = document.createElement("pre");
+      el.appendChild(pre);
+      pre.textContent = logText;
+      pre.scrollTop = pre.scrollHeight;
+      return;
+    }
+    if (pre.textContent === logText) return;
+    const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 28;
+    const top = pre.scrollTop;
+    pre.textContent = logText;
+    const keepAt = function(){
+      pre.scrollTop = nearBottom ? pre.scrollHeight : top;
+    };
+    keepAt();
+    requestAnimationFrame(keepAt);
+  });
   render();
   setTimeout(loadJobs, 2000);
 }

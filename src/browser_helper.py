@@ -2882,6 +2882,40 @@ def _native_auth_url(page, path):
     return f"{parsed.scheme}://{parsed.netloc}/api/auth/native{path}"
 
 
+def _csrf_from_browser_request(page, waterfall_id, url):
+    """POST /restart bằng phiên mạng của trình duyệt.
+
+    fetch trong trang hay chết với Failed to fetch khi trang vừa
+    chuyển miền. request của context không bị chặn CORS.
+    """
+    context = getattr(page, "context", None)
+    request = getattr(context, "request", None)
+    post = getattr(request, "post", None)
+    if post is None:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": origin,
+        "Referer": origin + "/",
+    }
+    if waterfall_id:
+        headers["X-Hatch-Waterfall-Id"] = waterfall_id
+    try:
+        response = post(url, headers=headers, data="{}")
+        text = response.text()
+        status = response.status
+    except Exception as error:
+        _status(
+            "Gọi /restart từ phiên trình duyệt không được "
+            f"({_short_error(error)})."
+        )
+        return None
+    return {"status": status, "text": text}
+
+
 def _api_post(page, path, payload, csrf_token=None, waterfall_id=None):
     """Gọi một API native của muse.ai TỪ TRONG trình duyệt.
 
@@ -2943,6 +2977,7 @@ def _fetch_csrf_token(page, waterfall_id=None):
         )
         return None
     result = None
+    last_error = None
     for attempt in (1, 2):
         try:
             result = page.evaluate(
@@ -2951,6 +2986,7 @@ def _fetch_csrf_token(page, waterfall_id=None):
             )
             break
         except Exception as error:
+            last_error = error
             # Trang vừa chuyển origin: fetch lần đầu hay chết
             # với Failed to fetch. Chờ một nhịp rồi gọi lại
             # đúng origin hiện tại.
@@ -2961,11 +2997,18 @@ def _fetch_csrf_token(page, waterfall_id=None):
                     pass
                 url = _native_auth_url(page, "/restart") or url
                 continue
-            _status(
-                "Không gọi được /restart để lấy CSRF token "
-                f"({_short_error(error)})."
-            )
-            return None
+    if result is None:
+        _status(
+            "Fetch trong trang không lấy được CSRF — "
+            "gọi /restart từ phiên trình duyệt."
+        )
+        result = _csrf_from_browser_request(page, waterfall_id, url)
+    if result is None:
+        _status(
+            "Không gọi được /restart để lấy CSRF token "
+            f"({_short_error(last_error) if last_error else 'không có phản hồi'})."
+        )
+        return None
     status = result.get("status", 0) if isinstance(result, dict) else 0
     text = result.get("text", "") if isinstance(result, dict) else ""
     if not 200 <= status < 300:
@@ -3195,10 +3238,22 @@ def _try_confirm_otp_api_full(page, code, token_box):
     lỗi). Phía gọi đọc registration_state trong đó để biết tài
     khoản cần hoàn tất hồ sơ hay đã đăng ký xong (chế độ đăng
     nhập Muse bằng tài khoản Meta)."""
+    digits = re.sub(r"\D", "", code or "")
+    if len(digits) != 6:
+        _status("Mã OTP không đủ 6 số — dùng nút bấm.")
+        return None
     try:
+        # Trang thật gửi thêm security_key_related_origins ở
+        # confirm-otp. Thiếu trường này server báo
+        # "Enter the security code" dù otp_code đã có.
         status, data, text = _api_post_authed(
             page, "/confirm-otp",
-            {"otp_code": code, "remember_device": True}, token_box,
+            {
+                "otp_code": digits,
+                "remember_device": True,
+                "security_key_related_origins": False,
+            },
+            token_box,
         )
     except Exception as error:
         _status(
@@ -4242,6 +4297,216 @@ def _raise_if_muse_waitlist(page):
     )
 
 
+def _muse_email_locator(page):
+    """Ô email của form đăng nhập Muse, kể cả nhãn nổi.
+
+    Trang dùng label "Mobile number or email", không phải lúc
+    nào cũng là placeholder. Tìm trên trang và trong khung nhúng.
+    """
+    frames = [page]
+    extra = getattr(page, "frames", None)
+    if extra:
+        try:
+            frames = list(extra) or frames
+        except Exception:
+            frames = [page]
+    for frame in frames:
+        finders = []
+        placeholder = getattr(frame, "get_by_placeholder", None)
+        label = getattr(frame, "get_by_label", None)
+        role = getattr(frame, "get_by_role", None)
+        if placeholder is not None:
+            finders.append(placeholder("Mobile number or email"))
+        if label is not None:
+            try:
+                finders.append(label("Mobile number or email"))
+            except Exception:
+                pass
+        if role is not None:
+            finders.append(
+                role("textbox", name="Mobile number or email")
+            )
+        for locator in finders:
+            if _locator_visible(locator):
+                return locator
+        css = getattr(frame, "locator", None)
+        if css is not None:
+            try:
+                box = css(
+                    'input[placeholder*="Mobile number or email" i]'
+                )
+            except Exception:
+                box = None
+            if box is not None and _locator_visible(box):
+                return box
+    return None
+
+
+def _trang_da_co_form_email(page):
+    """Trang chủ Muse đã hiện sẵn form, không cần bấm Log in góc trên.
+
+    Màn đúng là tiêu đề "Log in or create an account" cùng ô
+    "Mobile number or email" và nút Continue. Nút Log in xanh
+    ở góc phải là nút khác — bấm nó thì rời form này.
+    """
+    text = getattr(page, "get_by_text", None)
+    if text is None:
+        return False
+    try:
+        heading = text("Log in or create an account", exact=True)
+    except TypeError:
+        try:
+            heading = text("Log in or create an account")
+        except Exception:
+            return False
+    except Exception:
+        return False
+    return _locator_visible(heading)
+
+
+def _click_muse_login(page):
+    """Bấm lối vào đăng nhập: nút hoặc liên kết Log in."""
+    role = getattr(page, "get_by_role", None)
+    if role is None:
+        return False
+    for kind in ("button", "link"):
+        try:
+            locator = role(kind, name="Log in", exact=True)
+        except TypeError:
+            try:
+                locator = role(kind, name="Log in")
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if _locator_visible(locator) and _locator_enabled(locator):
+            _click_when_ready(page, locator, "Log in")
+            return True
+    return False
+
+
+_FILL_MUSE_EMAIL_JS = r"""
+(email) => {
+  const norm = (value) => (value || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const visible = (el) => {
+    if (!el) return false;
+    const box = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return box.width > 8 && box.height > 8
+      && style.visibility !== "hidden" && style.display !== "none";
+  };
+  const inputs = [...document.querySelectorAll("input, textarea, [role='textbox']")];
+  let hit = inputs.find((el) => {
+    const blob = [
+      el.getAttribute("placeholder"),
+      el.getAttribute("aria-label"),
+      el.getAttribute("name"),
+      el.id
+    ].join(" ");
+    return /mobile number or email/i.test(blob);
+  });
+  if (!hit) {
+    const label = [...document.querySelectorAll("label, span, div, p")].find((el) => {
+      return norm(el.innerText || el.textContent) === "mobile number or email" && visible(el);
+    });
+    if (label) {
+      label.click();
+      const root = label.closest("form, label, div") || label.parentElement;
+      hit = root && root.querySelector("input, textarea, [role='textbox']");
+    }
+  }
+  if (!hit || !visible(hit)) return {ok: false};
+  hit.focus();
+  const owner = hit instanceof HTMLTextAreaElement
+    ? HTMLTextAreaElement.prototype
+    : HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(owner, "value");
+  if (desc && desc.set) desc.set.call(hit, email);
+  else hit.value = email;
+  hit.dispatchEvent(new Event("input", {bubbles: true}));
+  hit.dispatchEvent(new Event("change", {bubbles: true}));
+  return {ok: norm(hit.value) === norm(email)};
+}
+"""
+
+
+def _mark_continue_button(page):
+    """Đánh dấu nút Continue của form email, không phải nút khác."""
+    try:
+        marked = page.evaluate(
+            """() => {
+              const norm = (value) => (value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+              const button = [...document.querySelectorAll("button")].find((el) => {
+                return norm(el.innerText) === "continue";
+              });
+              if (!button) return false;
+              button.setAttribute("data-muse-email-continue", "1");
+              return true;
+            }"""
+        )
+    except Exception:
+        return None
+    if not marked:
+        return None
+    return page.locator("[data-muse-email-continue='1']")
+
+
+_PAGES_GIU_FORM = set()
+
+
+def _giu_form_dang_nhap_muse(page):
+    """Giữ form email trên trang chủ muse.ai.
+
+    Trình duyệt mở https://muse.ai/ thì host này nhận HTTP 307
+    sang auth.muse.ai/aymh/. Trang đó chỉ còn câu "Not Logged In
+    / Please log in to see this page", không có ô email. Lời gọi
+    không mang header điều hướng của trình duyệt thì trả về đúng
+    form. Thay nội dung trang chủ bằng form đó.
+    """
+    if id(page) in _PAGES_GIU_FORM:
+        return
+    route = getattr(page, "route", None)
+    if route is None:
+        return
+    logged = {"done": False}
+
+    def handle(request_route):
+        try:
+            req = request_route.request
+            parsed = urllib.parse.urlparse(req.url)
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or "/"
+            if (
+                getattr(req, "resource_type", "") == "document"
+                and host in ("muse.ai", "www.muse.ai")
+                and path == "/"
+            ):
+                if not logged["done"]:
+                    logged["done"] = True
+                    _status(
+                        "muse.ai đẩy sang trang Not Logged In — "
+                        "giữ form email trên trang chủ."
+                    )
+                response = request_route.fetch()
+                request_route.fulfill(response=response)
+                return
+        except Exception:
+            pass
+        try:
+            request_route.continue_()
+        except Exception:
+            pass
+
+    try:
+        # Chỉ trang chủ. Không chặn mọi request: continue_()
+        # trên POST /confirm-otp làm rơi thân request, server
+        # không thấy mã và trả "Enter the security code."
+        route(re.compile(r"^https://(?:www\.)?muse\.ai/?$"), handle)
+    except Exception:
+        return
+    _PAGES_GIU_FORM.add(id(page))
+
+
 def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
     """Mở trang đăng ký, chờ form HIỆN HẲN rồi mới điền email.
 
@@ -4255,6 +4520,7 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
     lần, vẫn mất mới báo lỗi. Trả về nút Continue để main() bấm
     sau khi chụp mốc thư cũ.
     """
+    _giu_form_dang_nhap_muse(page)
     try:
         page.goto(
             SIGNUP_URL,
@@ -4285,64 +4551,53 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
     # trước cả form email. Luôn đóng trình duyệt để đổi proxy,
     # kể cả khi người gọi không truyền abort_on_waitlist.
     _raise_if_muse_waitlist(page)
-    _status("Đã mở trang https://muse.ai/ — chờ form hiển thị đầy đủ...")
-    email_field = page.get_by_role(
-        "textbox", name="Mobile number or email"
-    )
-    login_button = page.get_by_role("button", name="Log in")
-    continue_button = page.get_by_role(
-        "button", name="Continue", exact=True
-    )
-    deadline = time.monotonic() + PAGE_TIMEOUT_MS / 1000
-    while not _locator_visible(email_field):
+    _status("Đã mở trang https://muse.ai/ — điền ô email trên form sẵn có...")
+    # Trang vừa mở đã có "Log in or create an account", ô
+    # Mobile number or email và nút Continue. Không bấm nút
+    # Log in ở góc — đó là nút khác, bấm là rời form này.
+    # Không hỏi locator từng khung: mỗi khung có thể chờ hết
+    # hạn mặc định nên log đứng im ở dòng "chờ form".
+    deadline = time.monotonic() + 25
+    told = False
+    filled = False
+    while time.monotonic() < deadline:
         if page.is_closed():
             raise RuntimeError(
                 "Cửa sổ Chromium đã đóng trước khi form hiện."
             )
         _raise_if_muse_waitlist(page)
-        if _locator_visible(login_button):
-            _click_when_ready(page, login_button, "Log in")
+        try:
+            result = page.evaluate(_FILL_MUSE_EMAIL_JS, email)
+        except Exception:
+            result = None
+        if isinstance(result, dict) and result.get("ok"):
+            filled = True
             break
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "Chờ mãi không thấy form nhập email của Muse.ai."
-            )
-        page.wait_for_timeout(500)
-    email_field.wait_for(state="visible", timeout=PAGE_TIMEOUT_MS)
-    # Nút Continue phải HIỆN và BẬT (đổi sang màu sẵn sàng) rồi mới
-    # được điền email — nút còn xám/chưa bật nghĩa là trang chưa
-    # nạp xong, kể cả khi các ô đã có mặt trong DOM.
-    continue_button.wait_for(state="visible", timeout=BUTTON_TIMEOUT_MS)
-    ready_deadline = time.monotonic() + BUTTON_READY_TIMEOUT_MS / 1000
-    button_ready = False
-    while time.monotonic() < ready_deadline:
-        if page.is_closed():
-            raise RuntimeError(
-                "Cửa sổ Chromium đã đóng trước khi form sẵn sàng."
-            )
-        if _locator_enabled(continue_button):
-            button_ready = True
-            break
-        page.wait_for_timeout(500)
-    if button_ready:
-        _status("Nút Continue đã bật — form đã sẵn sàng.")
-    else:
-        _status(
-            "Nút Continue vẫn chưa bật sau "
-            f"{BUTTON_READY_TIMEOUT_MS // 1000} giây — điền email "
-            "trước để kích hoạt nút."
-        )
-    page.wait_for_timeout(UI_SETTLE_MS)
-    email_field.wait_for(state="visible", timeout=PAGE_TIMEOUT_MS)
-    _status(f"Form đã hiển thị đầy đủ — đang điền email {email}...")
-    for _ in range(2):
-        email_field.fill(email)
+        if not told and time.monotonic() > deadline - 20:
+            told = True
+            try:
+                body = " ".join(
+                    page.locator("body").inner_text(timeout=1500).split()
+                )[:160]
+            except Exception:
+                body = ""
+            if body:
+                _status(f"Chưa điền được ô email. Trang đang hiện: {body}")
         page.wait_for_timeout(400)
-        if email_field.input_value() == email:
-            return continue_button
-    raise RuntimeError(
-        "Email chưa được giữ trong form Muse.ai; chưa bấm Continue."
-    )
+    if not filled:
+        try:
+            where = (page.url or "")[:120]
+        except Exception:
+            where = ""
+        raise RuntimeError(
+            "Chờ mãi không thấy form nhập email của Muse.ai"
+            + (f" (đang ở {where})." if where else ".")
+        )
+    _status(f"Đã điền email {email} vào form trên trang.")
+    marked = _mark_continue_button(page)
+    if marked is not None:
+        return marked
+    return page.get_by_role("button", name="Continue", exact=True)
 
 
 def _capsolver_key():
@@ -5910,6 +6165,7 @@ def _run_muse_relogin(page, email, mailbox, existing_ids):
     mới. Không có cookie thì lỗi. Gặp "Join the waitlist" thì
     bỏ mail này ngay.
     """
+    _giu_form_dang_nhap_muse(page)
     try:
         page.goto(
             SIGNUP_URL,
