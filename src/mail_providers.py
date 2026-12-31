@@ -675,6 +675,18 @@ def _guerrilla_read(mailbox, message_id):
     return _html_to_text(body) if body else ""
 
 
+def _gmail_imap_list(mailbox):
+    import gmail_imap
+
+    return gmail_imap.list_messages(mailbox)
+
+
+def _gmail_imap_read(mailbox, message_id):
+    import gmail_imap
+
+    return gmail_imap.read_message(mailbox, message_id)
+
+
 # ----------------------------------------------------------------
 # Điều phối theo id dịch vụ.
 # ----------------------------------------------------------------
@@ -692,6 +704,7 @@ _LIST = {
     "maildrop.cc": _maildrop_list,
     "mail.tm": _mailtm_list,
     "guerrillamail": _guerrilla_list,
+    "gmail_imap": _gmail_imap_list,
 }
 _READ = {
     "tempmail.plus": _plus_read,
@@ -699,6 +712,7 @@ _READ = {
     "maildrop.cc": _maildrop_read,
     "mail.tm": _mailtm_read,
     "guerrillamail": _guerrilla_read,
+    "gmail_imap": _gmail_imap_read,
 }
 
 

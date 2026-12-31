@@ -82,6 +82,7 @@ DIRECT_MODE = False
 # đọc qua storage; thẻ chưa chuyển sang file thì storage đọc dự
 # phòng từ Credential Manager cũ, thẻ đơn cũ cũng vậy.
 CODE_TIMEOUT_SECONDS = 180
+GMAIL_CODE_TIMEOUT_SECONDS = 120
 PAGE_TIMEOUT_MS = 45000
 BUTTON_TIMEOUT_MS = 90000
 BUTTON_READY_TIMEOUT_MS = 30000
@@ -3169,14 +3170,17 @@ def _api_response_has_challenge(data, text):
 
 
 def _wait_for_code_from_mail(page, mailbox, existing_ids,
-                             watch_block=False):
+                             watch_block=False, new_account_only=False):
     """Chờ mã OTP trong hộp thư, không cần form mã trên trang
     (dùng cho luồng API — trang vẫn đang ở bước email). Nhịp và
     thời gian chờ giống hệt _wait_for_verification_code.
     watch_block: đăng ký Meta — trang báo từ chối thì bỏ proxy
     ngay, không chờ hết giờ hộp thư.
     """
-    deadline = time.monotonic() + CODE_TIMEOUT_SECONDS
+    timeout_seconds = (
+        GMAIL_CODE_TIMEOUT_SECONDS if new_account_only else CODE_TIMEOUT_SECONDS
+    )
+    deadline = time.monotonic() + timeout_seconds
     warned = False
     while time.monotonic() < deadline:
         if page.is_closed():
@@ -3185,7 +3189,11 @@ def _wait_for_code_from_mail(page, mailbox, existing_ids,
         if watch_block:
             _meta_raise_if_blocked(page)
         try:
-            code = _verification_code_from_new_messages(mailbox, existing_ids)
+            code = _verification_code_from_new_messages(
+                mailbox, existing_ids, new_account_only=new_account_only
+            )
+        except _ExistingAccountError:
+            raise
         except Exception:
             if not warned:
                 _status("Kiểm tra hộp thư bị rớt kết nối — đang thử lại...")
@@ -3194,9 +3202,16 @@ def _wait_for_code_from_mail(page, mailbox, existing_ids,
         if code:
             return code
         page.wait_for_timeout(4000)
+    if new_account_only:
+        detail = (
+            "OTP_TIMEOUT: Chờ quá 2 phút (120 giây) không thấy mã xác minh "
+            "về mail tổng — bỏ tài khoản này."
+        )
+        _status(detail)
+        raise TimeoutError(detail)
     raise TimeoutError(
         f"Không tìm thấy mã xác minh mới trong hộp thư "
-        f"{mailbox['provider']} sau {CODE_TIMEOUT_SECONDS} giây."
+        f"{mailbox['provider']} sau {timeout_seconds} giây."
     )
 
 
@@ -4130,6 +4145,10 @@ class _NeedFreshBrowser(RuntimeError):
     """Đăng nhập lại gặp lỗi yêu cầu: đóng trình duyệt, mở cái mới."""
 
 
+class _ExistingAccountError(RuntimeError):
+    """Raised in --gmail-new-only mode when the email already has a Meta account."""
+
+
 def _reject_blocked_request_proxy(page):
     """IP bị Muse từ chối yêu cầu thì bỏ proxy luôn.
 
@@ -4385,6 +4404,85 @@ def _click_muse_login(page):
     return False
 
 
+_BLUE_CONTINUE_READY_JS = r"""
+() => {
+  const norm = (value) => (value || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const visible = (el) => {
+    if (!el) return false;
+    const box = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return box.width > 8 && box.height > 8
+      && style.visibility !== "hidden"
+      && style.display !== "none"
+      && parseFloat(style.opacity || "1") > 0.5;
+  };
+  const isBlueBg = (el) => {
+    if (!el) return false;
+    const bg = window.getComputedStyle(el).backgroundColor || "";
+    const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return false;
+    const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+    const a = m[4] === undefined ? 1 : Number(m[4]);
+    return a > 0.5 && b >= 120 && b > r + 40 && b > g + 15;
+  };
+  const hasBlueVisual = (btn) => {
+    if (isBlueBg(btn)) return true;
+    let p = btn.parentElement;
+    for (let i = 0; i < 2 && p; i++, p = p.parentElement) {
+      if (isBlueBg(p)) return true;
+    }
+    for (const child of btn.querySelectorAll("*")) {
+      if (isBlueBg(child)) return true;
+    }
+    return false;
+  };
+  const buttons = [...document.querySelectorAll("button, [role='button']")];
+  const blueContinue = buttons.find((el) => {
+    if (norm(el.innerText || el.textContent) !== "continue") return false;
+    if (!visible(el)) return false;
+    const box = el.getBoundingClientRect();
+    if (box.width < 40 || box.height < 20) return false;
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+    return hasBlueVisual(el);
+  });
+  if (!blueContinue) return {ready: false, reason: "no_blue_continue"};
+  const inputs = [...document.querySelectorAll("input, textarea, [role='textbox']")];
+  let hit = inputs.find((el) => {
+    const blob = [
+      el.getAttribute("placeholder"),
+      el.getAttribute("aria-label"),
+      el.getAttribute("name"),
+      el.id
+    ].join(" ");
+    return /mobile number or email/i.test(blob) && visible(el);
+  });
+  if (!hit) {
+    const label = [...document.querySelectorAll("label, span, div, p")].find((el) => {
+      return norm(el.innerText || el.textContent) === "mobile number or email" && visible(el);
+    });
+    if (label) {
+      const root = label.closest("form, label, div") || label.parentElement;
+      const cand = root && root.querySelector("input, textarea, [role='textbox']");
+      if (cand && visible(cand)) hit = cand;
+    }
+  }
+  if (!hit) return {ready: false, reason: "no_email_input"};
+  return {ready: true};
+}
+"""
+
+_VERIFY_MUSE_EMAIL_JS = r"""
+(email) => {
+  const norm = (value) => (value || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const inputs = [...document.querySelectorAll("input, textarea, [role='textbox']")];
+  for (const el of inputs) {
+    const val = el.value !== undefined ? el.value : (el.innerText || el.textContent || "");
+    if (norm(val) === norm(email)) return true;
+  }
+  return false;
+}
+"""
+
 _FILL_MUSE_EMAIL_JS = r"""
 (email) => {
   const norm = (value) => (value || "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -4436,9 +4534,17 @@ def _mark_continue_button(page):
         marked = page.evaluate(
             """() => {
               const norm = (value) => (value || "").replace(/\\s+/g, " ").trim().toLowerCase();
-              const button = [...document.querySelectorAll("button")].find((el) => {
-                return norm(el.innerText) === "continue";
+              const visible = (el) => {
+                if (!el) return false;
+                const box = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return box.width > 8 && box.height > 8
+                  && style.visibility !== "hidden" && style.display !== "none";
+              };
+              const candidates = [...document.querySelectorAll("button, [role='button']")].filter((el) => {
+                return norm(el.innerText || el.textContent) === "continue";
               });
+              const button = candidates.find((el) => visible(el) && !el.disabled) || candidates[0];
               if (!button) return false;
               button.setAttribute("data-muse-email-continue", "1");
               return true;
@@ -4551,15 +4657,16 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
     # trước cả form email. Luôn đóng trình duyệt để đổi proxy,
     # kể cả khi người gọi không truyền abort_on_waitlist.
     _raise_if_muse_waitlist(page)
-    _status("Đã mở trang https://muse.ai/ — điền ô email trên form sẵn có...")
-    # Trang vừa mở đã có "Log in or create an account", ô
-    # Mobile number or email và nút Continue. Không bấm nút
-    # Log in ở góc — đó là nút khác, bấm là rời form này.
-    # Không hỏi locator từng khung: mỗi khung có thể chờ hết
-    # hạn mặc định nên log đứng im ở dòng "chờ form".
-    deadline = time.monotonic() + 25
+    _status(
+        "Đã mở trang https://muse.ai/ — chờ nút Continue xanh hiện lên "
+        "rồi mới điền email..."
+    )
+    # Wait until the blue Continue button is visible and enabled before filling
+    # the email input; filling before hydration completes causes the page to
+    # wipe the input value.
+    deadline = time.monotonic() + 30
     told = False
-    filled = False
+    ready = False
     while time.monotonic() < deadline:
         if page.is_closed():
             raise RuntimeError(
@@ -4567,13 +4674,13 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
             )
         _raise_if_muse_waitlist(page)
         try:
-            result = page.evaluate(_FILL_MUSE_EMAIL_JS, email)
+            state = page.evaluate(_BLUE_CONTINUE_READY_JS)
         except Exception:
-            result = None
-        if isinstance(result, dict) and result.get("ok"):
-            filled = True
+            state = None
+        if isinstance(state, dict) and state.get("ready"):
+            ready = True
             break
-        if not told and time.monotonic() > deadline - 20:
+        if not told and time.monotonic() > deadline - 22:
             told = True
             try:
                 body = " ".join(
@@ -4582,7 +4689,50 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
             except Exception:
                 body = ""
             if body:
-                _status(f"Chưa điền được ô email. Trang đang hiện: {body}")
+                _status(
+                    "Đang chờ nút Continue xanh sẵn sàng trước khi điền "
+                    f"email. Trang đang hiện: {body}"
+                )
+        page.wait_for_timeout(400)
+    if not ready:
+        try:
+            where = (page.url or "")[:120]
+        except Exception:
+            where = ""
+        raise RuntimeError(
+            "Chờ mãi không thấy nút Continue xanh và ô email của Muse.ai"
+            + (f" (đang ở {where})." if where else ".")
+        )
+    # Settle briefly after the blue Continue button appears so late hydration
+    # scripts finish before we type the email.
+    page.wait_for_timeout(500)
+    filled = False
+    fill_deadline = max(deadline, time.monotonic() + 10)
+    while time.monotonic() < fill_deadline:
+        if page.is_closed():
+            raise RuntimeError(
+                "Cửa sổ Chromium đã đóng trước khi điền email."
+            )
+        _raise_if_muse_waitlist(page)
+        try:
+            result = page.evaluate(_FILL_MUSE_EMAIL_JS, email)
+        except Exception:
+            result = None
+        if isinstance(result, dict) and result.get("ok"):
+            # Re-verify after a short pause that the page did not clear the input.
+            page.wait_for_timeout(600)
+            try:
+                still_there = bool(
+                    page.evaluate(_VERIFY_MUSE_EMAIL_JS, email)
+                )
+            except Exception:
+                still_there = False
+            if still_there:
+                filled = True
+                break
+            _status(
+                "Ô email bị trang xoá sau khi điền — đang điền lại..."
+            )
         page.wait_for_timeout(400)
     if not filled:
         try:
@@ -4590,10 +4740,10 @@ def _open_signup_and_submit_email(page, email, abort_on_waitlist=False):
         except Exception:
             where = ""
         raise RuntimeError(
-            "Chờ mãi không thấy form nhập email của Muse.ai"
+            "Không giữ được email trong ô nhập của Muse.ai"
             + (f" (đang ở {where})." if where else ".")
         )
-    _status(f"Đã điền email {email} vào form trên trang.")
+    _status(f"Đã điền email {email} vào form trên trang (đã xác nhận không bị xoá).")
     marked = _mark_continue_button(page)
     if marked is not None:
         return marked
@@ -6289,6 +6439,10 @@ def main():
     relogin = "--relogin" in flags
     # --headless: vẫn chạy Chromium, không hiện cửa sổ.
     headless = "--headless" in flags
+    # --gmail-new-only: isolated Gmail mode — accept only newly created Meta
+    # accounts ('Confirm your email for your new Meta account'), reject login
+    # OTPs ('Use code ... to log in'), and harvest own invite before redeeming.
+    gmail_new_only = "--gmail-new-only" in flags
     # --card <id>: id kho của thẻ đã giữ chỗ cho tài khoản này
     # (coordinator truyền khi chạy nhiều luồng; id dạng
     # card-<hex>, không phải số thẻ, không trùng với số luồng).
@@ -6474,6 +6628,7 @@ def main():
                 use_api = False
             else:
                 use_api = _try_send_otp_api(page, email, token_box)
+        api_sent_otp = use_api
         tos_version = None
         requires_name = False
         login_complete = None
@@ -6483,7 +6638,10 @@ def main():
                 f"{mailbox['provider']}..."
             )
             try:
-                code = _wait_for_code_from_mail(page, mailbox, existing_ids)
+                code = _wait_for_code_from_mail(
+                    page, mailbox, existing_ids,
+                    new_account_only=gmail_new_only,
+                )
             except TimeoutError:
                 _status(
                     "Chờ mã OTP qua API hết giờ — bấm Continue để "
@@ -6527,14 +6685,15 @@ def main():
         # còn lại, không nhập lại email/mã, không chờ form thẻ.
         already_logged_in = False
         if not use_api:
+            # Re-snapshot baseline only when an earlier API send-otp call
+            # actually sent a code; snapshot BEFORE clicking Continue so a
+            # fast-arriving Gmail/IMAP OTP is never swallowed as existing.
+            if api_sent_otp:
+                try:
+                    existing_ids = _get_message_ids(mailbox)
+                except Exception:
+                    pass
             _click_when_ready(page, continue_button, "Continue")
-            # Mốc thư cũ chụp lại sau khi bấm: mã OTP của lần gửi
-            # qua API (nếu có) coi như thư cũ, chỉ chờ mã mới gửi
-            # lại qua nút bấm.
-            try:
-                existing_ids = _get_message_ids(mailbox)
-            except Exception:
-                pass
             _status(
                 "Đã gửi email, đang chờ mã xác minh từ "
                 f"{mailbox['provider']}..."
@@ -6542,6 +6701,7 @@ def main():
             code = _wait_for_verification_code(
                 page, mailbox, existing_ids,
                 reject_blocked=muse_login,
+                new_account_only=gmail_new_only,
             )
             _status("Đã nhận mã xác minh, đang điền mã...")
             _fill_verification_code(page, code)
@@ -6647,6 +6807,14 @@ def main():
             else:
                 profile_result = _ensure_profile_form(page, email=email)
                 if profile_result == "logged-in":
+                    if gmail_new_only:
+                        detail = (
+                            "EXISTING_ACCOUNT: Tài khoản đã tồn tại sẵn "
+                            "(vào thẳng giao diện, không tạo hồ sơ mới) "
+                            "— bỏ qua, không lưu."
+                        )
+                        _status(detail)
+                        raise _ExistingAccountError(detail)
                     # Đăng ký mà bấm Continue ở màn liên kết rồi
                     # vào thẳng giao diện: tài khoản đã có sẵn,
                     # không điền hồ sơ nữa.
@@ -6825,33 +6993,60 @@ def main():
             # đây, không lưu cookie/mã mời của tài khoản sai.
             _verify_muse_account(page, email)
             redeem_code = _load_redeem_code()
-            # Cả đăng ký lẫn đăng nhập Muse bằng Meta: nhập mã mời
-            # của tài khoản trước (nếu có), rồi mới lấy mã của
-            # chính tài khoản này cho tài khoản sau.
-            if redeem_code:
-                if _redeem_invite_code(page, redeem_code):
+            if gmail_new_only:
+                # Isolated Gmail mode order: harvest this new account's own
+                # invite code FIRST, then redeem the previous account's code.
+                own_code = _harvest_invite_code(page)
+                if own_code:
+                    _status(f"INVITE_CODE: {own_code}")
                     _status(
-                        f"Đã quy đổi mã mời {redeem_code} của tài "
-                        "khoản trước."
+                        f"Đã lấy mã mời của tài khoản này: {own_code} — "
+                        "tài khoản sau sẽ quy đổi mã này."
                     )
                 else:
                     _status(
-                        f"Không quy đổi được mã mời {redeem_code} — "
-                        "tài khoản vẫn được lưu; bạn có thể tự quy "
-                        "đổi trong Cài đặt trong vòng 48 giờ."
+                        "Không lấy được mã mời của tài khoản này — "
+                        "tài khoản sau sẽ dùng tiếp mã đang chờ hiện tại."
                     )
-            own_code = _harvest_invite_code(page)
-            if own_code:
-                _status(f"INVITE_CODE: {own_code}")
-                _status(
-                    f"Đã lấy mã mời của tài khoản này: {own_code} — "
-                    "tài khoản sau sẽ quy đổi mã này."
-                )
+                if redeem_code:
+                    if _redeem_invite_code(page, redeem_code):
+                        _status(
+                            f"Đã quy đổi mã mời {redeem_code} của luồng trước."
+                        )
+                    else:
+                        _status(
+                            f"Không quy đổi được mã mời {redeem_code} — "
+                            "tài khoản vẫn được lưu; bạn có thể tự quy "
+                            "đổi trong Cài đặt trong vòng 48 giờ."
+                        )
             else:
-                _status(
-                    "Không lấy được mã mời của tài khoản này — "
-                    "tài khoản sau sẽ dùng tiếp mã đang chờ hiện tại."
-                )
+                # Cả đăng ký lẫn đăng nhập Muse bằng Meta: nhập mã mời
+                # của tài khoản trước (nếu có), rồi mới lấy mã của
+                # chính tài khoản này cho tài khoản sau.
+                if redeem_code:
+                    if _redeem_invite_code(page, redeem_code):
+                        _status(
+                            f"Đã quy đổi mã mời {redeem_code} của tài "
+                            "khoản trước."
+                        )
+                    else:
+                        _status(
+                            f"Không quy đổi được mã mời {redeem_code} — "
+                            "tài khoản vẫn được lưu; bạn có thể tự quy "
+                            "đổi trong Cài đặt trong vòng 48 giờ."
+                        )
+                own_code = _harvest_invite_code(page)
+                if own_code:
+                    _status(f"INVITE_CODE: {own_code}")
+                    _status(
+                        f"Đã lấy mã mời của tài khoản này: {own_code} — "
+                        "tài khoản sau sẽ quy đổi mã này."
+                    )
+                else:
+                    _status(
+                        "Không lấy được mã mời của tài khoản này — "
+                        "tài khoản sau sẽ dùng tiếp mã đang chờ hiện tại."
+                    )
             cookie_header = _session_cookie_header(page)
             if cookie_header:
                 _status(f"SESSION_COOKIE: {cookie_header}")
@@ -7188,11 +7383,11 @@ def _load_mailbox(email):
         and data.get("email") == email
         and data.get("provider")
     ):
-        return {
-            "provider": data["provider"],
-            "email": email,
-            "secret": data.get("secret") or "",
-        }
+        loaded = dict(data)
+        loaded["provider"] = data["provider"]
+        loaded["email"] = email
+        loaded["secret"] = data.get("secret") or ""
+        return loaded
     return {
         "provider": mail_providers.DEFAULT_PROVIDER,
         "email": email,
@@ -7237,7 +7432,45 @@ def _extract_loose_code(text):
     return found[0] if found else None
 
 
-def _verification_code_from_new_messages(mailbox, existing_ids):
+_EXISTING_LOGIN_PATTERNS = (
+    r"\buse\s+code\s+\d{4,8}\s+to\s+log\s*in\b",
+    r"\bto\s+log\s*in\b",
+    r"\blog\s+into\s+your\s+meta\s+account\b",
+    r"\blogin\s+code\b",
+    r"để\s+đăng\s+nhập",
+    r"đăng\s+nhập\s+vào\s+tài\s+khoản\s+meta",
+    r"mã\s+đăng\s+nhập",
+)
+
+_NEW_ACCOUNT_PATTERNS = (
+    r"confirm\s+your\s+email\s+for\s+your\s+new\s+meta\s+account",
+    r"for\s+your\s+new\s+meta\s+account",
+    r"\bnew\s+meta\s+account\b",
+    r"\bconfirmation\s+code\b",
+    r"xác\s+nhận\s+email\s+cho\s+tài\s+khoản\s+meta\s+mới",
+    r"tài\s+khoản\s+meta\s+mới",
+)
+
+
+def _classify_meta_otp_email(subject, body):
+    """Classify a Meta OTP email as 'new_account', 'existing_login', or 'other'.
+
+    - 'existing_login': e.g. 'Use code 652543 to log in' /
+      'You can log into your Meta Account... Login code ...'
+    - 'new_account': e.g. 'Confirm your email for your new Meta account' /
+      'Please confirm your email for your new Meta account... Confirmation code ...'
+    - 'other': unrelated emails (e.g. card payment alerts) ignored in new-only mode.
+    """
+    combined = f"{subject or ''}\n{body or ''}".lower()
+    if any(re.search(pat, combined) for pat in _EXISTING_LOGIN_PATTERNS):
+        return "existing_login"
+    if any(re.search(pat, combined) for pat in _NEW_ACCOUNT_PATTERNS):
+        return "new_account"
+    return "other"
+
+
+def _verification_code_from_new_messages(mailbox, existing_ids,
+                                         new_account_only=False):
     """Tìm mã xác minh trong các thư MỚI của hộp thư.
 
     Ưu tiên mã 6 số trên TOÀN BỘ thư mới trước (tiêu đề tất cả
@@ -7246,8 +7479,13 @@ def _verification_code_from_new_messages(mailbox, existing_ids):
     số sẽ vớ nhầm (live 2026-11-13: lấy "4828" thay vì mã 6
     số, form báo "should have 6 digits"). Chỉ khi không có mã
     6 số nào mới lấy số 4-8 chữ số đầu tiên.
+
+    When new_account_only=True, only 'new_account' confirmation emails are
+    accepted; an 'existing_login' email immediately raises _ExistingAccountError,
+    and unrelated ('other') emails are ignored.
     """
     new_messages = []
+    existing_login_subject = None
     for message in mail_providers.list_messages(mailbox):
         message_id = _message_id(message)
         if not message_id or message_id in existing_ids:
@@ -7257,7 +7495,16 @@ def _verification_code_from_new_messages(mailbox, existing_ids):
             body = mail_providers.read_message(mailbox, message_id)
         except Exception:
             body = ""
-        new_messages.append((subject, body or ""))
+        body = body or ""
+        if new_account_only:
+            kind = _classify_meta_otp_email(subject, body)
+            if kind == "existing_login":
+                if existing_login_subject is None:
+                    existing_login_subject = subject or "Use code to log in"
+                continue
+            if kind != "new_account":
+                continue
+        new_messages.append((subject, body))
     for subject, _body in new_messages:
         code = _extract_strict_code(subject)
         if code:
@@ -7273,6 +7520,14 @@ def _verification_code_from_new_messages(mailbox, existing_ids):
         code = _extract_loose_code(body)
         if code:
             return code
+    if new_account_only and existing_login_subject is not None:
+        detail = (
+            "EXISTING_ACCOUNT: Email đã có tài khoản Meta "
+            f"(nhận thư đăng nhập '{existing_login_subject}', "
+            "không phải thư tạo mới) — bỏ qua, không lưu."
+        )
+        _status(detail)
+        raise _ExistingAccountError(detail)
     return None
 
 
@@ -7301,8 +7556,12 @@ def _verification_input(page):
 
 
 def _wait_for_verification_code(page, mailbox, existing_ids,
-                                 reject_blocked=False):
-    deadline = time.monotonic() + CODE_TIMEOUT_SECONDS
+                                 reject_blocked=False,
+                                 new_account_only=False):
+    timeout_seconds = (
+        GMAIL_CODE_TIMEOUT_SECONDS if new_account_only else CODE_TIMEOUT_SECONDS
+    )
+    deadline = time.monotonic() + timeout_seconds
     code = None
     warned = False
     while time.monotonic() < deadline:
@@ -7321,8 +7580,10 @@ def _wait_for_verification_code(page, mailbox, existing_ids,
         if code is None:
             try:
                 code = _verification_code_from_new_messages(
-                    mailbox, existing_ids
+                    mailbox, existing_ids, new_account_only=new_account_only
                 )
+            except _ExistingAccountError:
+                raise
             except Exception:
                 # Một lần rớt kết nối tới dịch vụ mail không
                 # được giết cả tài khoản — bỏ qua lượt kiểm tra
@@ -7336,9 +7597,16 @@ def _wait_for_verification_code(page, mailbox, existing_ids,
         if code and fields:
             return code
         page.wait_for_timeout(4000)
+    if new_account_only:
+        detail = (
+            "OTP_TIMEOUT: Chờ quá 2 phút (120 giây) không thấy mã xác minh "
+            "về mail tổng — bỏ tài khoản này."
+        )
+        _status(detail)
+        raise TimeoutError(detail)
     raise TimeoutError(
         f"Không tìm thấy mã xác minh mới trong hộp thư "
-        f"{mailbox['provider']} sau {CODE_TIMEOUT_SECONDS} giây."
+        f"{mailbox['provider']} sau {timeout_seconds} giây."
     )
 
 

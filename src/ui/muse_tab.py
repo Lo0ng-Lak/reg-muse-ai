@@ -86,7 +86,7 @@ class MuseTab(ttk.Frame):
             columns=("limit", "used", "status"),
             show="tree headings",
             height=5,
-            selectmode="browse",
+            selectmode="extended",
         )
         self.vault_tree.heading("#0", text="Tên thẻ")
         self.vault_tree.heading("limit", text="Giới hạn")
@@ -98,6 +98,8 @@ class MuseTab(ttk.Frame):
         self.vault_tree.column("status", width=140)
         self.vault_tree.grid(row=0, column=0, sticky="ew")
         self.vault_tree.bind("<<TreeviewSelect>>", self._on_vault_select)
+        self.vault_tree.bind("<Control-a>", self._select_all_vault_cards)
+        self.vault_tree.bind("<Control-A>", self._select_all_vault_cards)
         ttk.Label(
             vault_frame,
             text=(
@@ -265,17 +267,29 @@ class MuseTab(ttk.Frame):
         if warning:
             self.app.append_log(warning)
 
+    def _vault_selections(self):
+        selected = set(self.vault_tree.selection())
+        if not selected:
+            return []
+        return [
+            card
+            for card in getattr(self, "_vault_cards", [])
+            if card["id"] in selected
+        ]
+
     def _vault_selection(self):
         """Thẻ đang chọn trong danh sách kho (dict id/label/limit/
         used), hoặc None khi chưa chọn thẻ nào."""
-        selected = self.vault_tree.selection()
-        if not selected:
-            return None
-        card_id = selected[0]
-        for card in getattr(self, "_vault_cards", []):
-            if card["id"] == card_id:
-                return card
-        return None
+        cards = self._vault_selections()
+        return cards[0] if cards else None
+
+    def _select_all_vault_cards(self, _event=None):
+        if self.coordinator.running:
+            return "break"
+        children = self.vault_tree.get_children()
+        if children:
+            self.vault_tree.selection_set(children)
+        return "break"
 
     def _on_vault_select(self, event):
         card = self._vault_selection()
@@ -378,29 +392,43 @@ class MuseTab(ttk.Frame):
         )
 
     def _delete_vault_card(self):
-        """Xoá thẻ khỏi kho (cả file thẻ lẫn danh mục). Hộp xác nhận chỉ nêu nhãn thẻ, không nêu số thẻ."""
+        """Xoá một hoặc nhiều thẻ đang chọn khỏi kho."""
         if self.coordinator.running:
             return
-        card = self._vault_selection()
-        if card is None:
+        cards = self._vault_selections()
+        if not cards:
             messagebox.showwarning(
                 "Chưa chọn thẻ",
-                "Chọn một thẻ trong danh sách kho thẻ trước.",
+                "Chọn một hoặc nhiều thẻ trong danh sách kho thẻ trước "
+                "(giữ Ctrl / Shift để chọn nhiều thẻ, hoặc Ctrl+A để chọn hết).",
             )
             return
-        if not messagebox.askokcancel(
-            "Xoá thẻ",
-            f"Xoá thẻ {card['label']} khỏi kho thẻ? Thẻ sẽ bị xoá "
-            "khỏi file kho thẻ và không dùng được nữa.",
-        ):
+        if len(cards) == 1:
+            prompt = (
+                f"Xoá thẻ {cards[0]['label']} khỏi kho thẻ? Thẻ sẽ bị xoá "
+                "khỏi file kho thẻ và không dùng được nữa."
+            )
+        else:
+            prompt = (
+                f"Xoá {len(cards)} thẻ đã chọn khỏi kho thẻ? Các thẻ này "
+                "sẽ bị xoá khỏi file kho thẻ và không dùng được nữa."
+            )
+        if not messagebox.askokcancel("Xoá thẻ", prompt):
             return
+        deleted = 0
         try:
-            storage._delete_vault_card(card["id"])
+            for card in cards:
+                storage._delete_vault_card(card["id"])
+                deleted += 1
         except Exception as error:
+            self._refresh_vault()
             messagebox.showerror("Không xoá được thẻ", str(error))
             return
         self._refresh_vault()
-        self.app.append_log(f"Đã xoá thẻ {card['label']} khỏi kho thẻ.")
+        if deleted == 1:
+            self.app.append_log(f"Đã xoá thẻ {cards[0]['label']} khỏi kho thẻ.")
+        else:
+            self.app.append_log(f"Đã xoá {deleted} thẻ khỏi kho thẻ.")
 
     def _save_vault_limit(self):
         """Đặt giới hạn / thẻ cho thẻ đang chọn (0 = không giới hạn)."""

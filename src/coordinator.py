@@ -6,6 +6,7 @@ báo về qua hàng đợi `events` — giao diện poll hàng đợi đó để
 log và cập nhật tiến độ.
 """
 
+from collections import deque
 import queue
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import gmail_imap
+import gmail_mode_store
 import mail_providers
 import paths
 import proxy_pool
@@ -354,6 +357,13 @@ class RunSettings:
     ip_target: object = None
     # Ẩn cửa sổ Chromium. Trình duyệt vẫn chạy, chỉ không hiện.
     headless: bool = False
+    # Isolated Gmail + Master Mailbox mode (direct Muse.ai registration).
+    gmail_mode: bool = False
+    gmail_list: list = field(default_factory=list)
+    gmail_master_email: str = ""
+    gmail_imap_host: str = gmail_imap.DEFAULT_IMAP_HOST
+    gmail_imap_port: int = gmail_imap.DEFAULT_IMAP_PORT
+    gmail_output_path: str = ""
 
 
 class Coordinator:
@@ -487,7 +497,9 @@ class Coordinator:
                         "Ẩn trình duyệt: Chromium vẫn chạy, không hiện cửa sổ.",
                     )
                 )
-            if settings.relogin:
+            if settings.gmail_mode:
+                success, fail = self._run_gmail_registration_loop(settings)
+            elif settings.relogin:
                 success, fail = self._run_relogin_loop(settings)
             elif settings.meta_login:
                 success, fail = self._run_login_loop(settings)
@@ -1788,9 +1800,468 @@ class Coordinator:
             if index < label_total and not self.stop_event.is_set():
                 time.sleep(PAUSE_BETWEEN_ACCOUNTS_SECONDS)
 
+    def _run_gmail_registration_loop(self, settings):
+        """Dedicated direct Muse.ai registration loop using pre-provided Gmails
+        and a single master Gmail IMAP mailbox for OTP retrieval.
+
+        Completely isolated from temp-mail registration, accounts.db, and
+        meta_accounts.xlsx. Results are written solely to settings.gmail_output_path.
+        """
+        pending = list(settings.gmail_list or [])
+        if settings.total > 0:
+            pending = pending[: settings.total]
+        if not pending:
+            self.events.put(
+                (
+                    "log",
+                    "Không còn Gmail nào chưa đăng ký trong danh sách.",
+                )
+            )
+            return 0, 0
+        pool = settings.pool
+        direct = settings.direct
+        requested_lanes = max(1, min(int(settings.lanes), 5))
+        if direct:
+            lanes = min(requested_lanes, len(pending))
+            self.report_ip(proxy_pool._check_public_ip())
+        else:
+            lanes = max(1, min(requested_lanes, len(pool), len(pending)))
+        if direct and lanes > 1:
+            self.events.put(
+                (
+                    "log",
+                    f"Chế độ IP máy (VPN): {lanes} luồng dùng chung "
+                    "1 IP của máy — IP bị Meta chặn là dừng cả lượt chạy.",
+                )
+            )
+        shared = {
+            "success": 0,
+            "fail": 0,
+            "queue": deque(pending),
+            "pending_code": (settings.invite or "").strip().upper(),
+            "vault": _CardVaultRun(settings.cards, settings.manual_card),
+            "card_stop_logged": False,
+        }
+        shared_lock = threading.Lock()
+        self.events.put(
+            (
+                "log",
+                f"Bắt đầu đăng ký trực tiếp Muse.ai cho {len(pending)} Gmail "
+                f"({lanes} luồng) — lấy OTP qua mail tổng {settings.gmail_master_email}.",
+            )
+        )
+        threads = []
+        for lane_no in range(1, lanes + 1):
+            subset = [DIRECT_PROXY_LINE] if direct else pool[lane_no - 1::lanes]
+            lane_args = (
+                settings,
+                lane_no,
+                lanes,
+                len(pending),
+                subset,
+                shared,
+                shared_lock,
+                settings.invite,
+            )
+            if lanes == 1:
+                self._run_gmail_lane(*lane_args)
+            else:
+                thread = threading.Thread(
+                    target=self._run_gmail_lane,
+                    args=lane_args,
+                    name=f"gmail-lane-{lane_no}",
+                    daemon=True,
+                )
+                thread.start()
+                threads.append(thread)
+        for thread in threads:
+            thread.join()
+        return shared["success"], shared["fail"]
+
+    def _run_gmail_lane(
+        self, settings, lane_no, lanes, total_planned, subset,
+        shared, shared_lock, seed,
+    ):
+        """Worker lane pulling pre-provided Gmails from the shared queue."""
+        helper = paths.SRC_DIR / "browser_helper.py"
+        suffix = "" if lane_no == 1 else f"-{lane_no}"
+        self._lane_local.suffix = suffix
+        multi = lanes > 1
+        lane_tag = f"[Luồng {lane_no}] " if multi else ""
+        rotation = proxy_pool._ProxyRotation(subset, settings.per_proxy)
+        written_proxy_index = None
+        lane_done = 0
+
+        while not self.stop_event.is_set():
+            if rotation.all_retired():
+                self.events.put(
+                    (
+                        "log",
+                        f"{lane_tag}Toàn bộ proxy của luồng đã bị "
+                        "đưa vào kho proxy lỗi — luồng dừng.",
+                    )
+                )
+                break
+            card = None
+            switched_from = None
+            card_hit = False
+            log_card_stop = False
+            address = None
+            with shared_lock:
+                if not shared["queue"]:
+                    break
+                vault = shared["vault"]
+                card, switched_from, card_hit = vault.reserve()
+                log_card_stop = (
+                    card_hit and not shared["card_stop_logged"]
+                )
+                if log_card_stop:
+                    shared["card_stop_logged"] = True
+                if not card_hit:
+                    address = shared["queue"].popleft()
+            if card_hit:
+                if log_card_stop:
+                    self.events.put(("log", vault.stop_message()))
+                break
+            if switched_from is not None:
+                self.events.put(
+                    (
+                        "log",
+                        f"{lane_tag}Thẻ {switched_from.label} đã đủ "
+                        f"giới hạn — tự động chuyển sang thẻ {card.label}.",
+                    )
+                )
+            try:
+                card_holder = {"card": card}
+                lane_done += 1
+                display = f"L{lane_no} · {lane_done}" if multi else lane_done
+                label_total = "∞" if multi else total_planned
+                proxy_index, line = rotation.current()
+                if proxy_index != written_proxy_index:
+                    written_proxy_index = proxy_index
+                    try:
+                        storage._write_active_proxy(line, suffix)
+                        note = ""
+                    except OSError as error:
+                        note = f" (không ghi được proxy{suffix}.txt: {error})"
+                    if settings.direct:
+                        self.events.put(
+                            (
+                                "log",
+                                "Chế độ IP máy (VPN): không dùng proxy — "
+                                f"mọi tài khoản chạy qua IP của máy này.{note}",
+                            )
+                        )
+                    else:
+                        self.events.put(
+                            (
+                                "log",
+                                f"{lane_tag}Proxy #{proxy_index + 1}/{len(subset)}: "
+                                f"{proxy_pool._proxy_display(line)} — dùng cho các "
+                                f"tài khoản tiếp theo.{note}",
+                            )
+                        )
+                with shared_lock:
+                    s_now = shared["success"]
+                    f_now = shared["fail"]
+                card_note = shared["vault"].note_for(card)
+                self.events.put(
+                    (
+                        "progress",
+                        (
+                            lane_no,
+                            lane_done,
+                            label_total,
+                            s_now,
+                            f_now,
+                            card_note,
+                            multi,
+                        ),
+                    )
+                )
+                # Keep secret empty in mailbox.txt; helper reads App Password from keyring.
+                mailbox = {
+                    "provider": gmail_imap.PROVIDER_ID,
+                    "email": address,
+                    "secret": "",
+                    "master_email": settings.gmail_master_email,
+                    "imap_host": settings.gmail_imap_host,
+                    "imap_port": settings.gmail_imap_port,
+                }
+                self.events.put(
+                    (
+                        "log",
+                        f"[{display}/{label_total}] Dùng Gmail {address} "
+                        f"(OTP từ {settings.gmail_master_email}) — bắt đầu đăng ký Muse.ai.",
+                    )
+                )
+                with shared_lock:
+                    redeem_for_this = shared["pending_code"]
+                try:
+                    storage._write_redeem_code(redeem_for_this, suffix)
+                except OSError:
+                    pass
+                try:
+                    storage._write_mailbox(mailbox, suffix)
+                except OSError as error:
+                    with shared_lock:
+                        shared["fail"] += 1
+                    self.events.put(
+                        (
+                            "log",
+                            f"[{display}/{label_total}] Không ghi được file "
+                            f"mailbox{suffix}.txt cho {address}: {error}",
+                        )
+                    )
+                    continue
+                (
+                    helper_ok,
+                    burned,
+                    waitlisted,
+                    load_failed,
+                    cookie,
+                    own_invite,
+                    card_skipped,
+                    facebook,
+                    fail_reason,
+                ) = self._run_helper(
+                    helper,
+                    address,
+                    display,
+                    label_total,
+                    meta=False,
+                    muse_login=False,
+                    card_id=card.card_id if card is not None else "",
+                    card_holder=card_holder,
+                    vault=shared["vault"],
+                    vault_lock=shared_lock,
+                    gmail_new_only=True,
+                )
+                card = card_holder["card"]
+                if not load_failed:
+                    rotation.clear_load_fail_strikes(line)
+                existing_account = (
+                    "EXISTING_ACCOUNT:" in (fail_reason or "")
+                    or (helper_ok and card_skipped)
+                )
+                otp_timed_out = (
+                    not helper_ok and "OTP_TIMEOUT:" in (fail_reason or "")
+                )
+                if helper_ok and not existing_account:
+                    saved = False
+                    save_error = None
+                    with shared_lock:
+                        try:
+                            gmail_mode_store.append_gmail_account_row(
+                                settings.gmail_output_path,
+                                address,
+                                master_email=settings.gmail_master_email,
+                                cookie=cookie,
+                                invite=own_invite,
+                            )
+                            saved = True
+                            shared["success"] += 1
+                            if not card_skipped:
+                                shared["vault"].record_success(card)
+                        except RuntimeError as error:
+                            shared["fail"] += 1
+                            save_error = error
+                    self.events.put(("gmail_refresh", None))
+                    if saved:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] ✔ PASS (tạo mới) "
+                                f"{address} — đã lưu vào {Path(settings.gmail_output_path).name}.",
+                            )
+                        )
+                    else:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] {address} đã đăng ký xong "
+                                f"nhưng không ghi được file Excel: {save_error}",
+                            )
+                        )
+                    if own_invite and not settings.single_invite:
+                        with shared_lock:
+                            shared["pending_code"] = own_invite
+                        try:
+                            gmail_mode_store.save_gmail_invite(own_invite)
+                        except OSError:
+                            pass
+                        self.events.put(("gmail_invite", own_invite))
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] Chuỗi mã giới thiệu: "
+                                f"luồng kế tiếp sẽ nhập mã {own_invite}.",
+                            )
+                        )
+                    elif own_invite and settings.single_invite and redeem_for_this:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] Chế độ 1 mã mời: "
+                                f"tài khoản tiếp theo vẫn nhập mã {redeem_for_this}.",
+                            )
+                        )
+                elif existing_account:
+                    with shared_lock:
+                        shared["fail"] += 1
+                        try:
+                            gmail_mode_store.mark_gmail_done(
+                                address, status="existing"
+                            )
+                        except OSError:
+                            pass
+                    self.events.put(("gmail_refresh", None))
+                    self.events.put(
+                        (
+                            "log",
+                            f"[{display}/{label_total}] ⊘ Bỏ qua {address}: "
+                            "mail đã có tài khoản Meta sẵn (không phải tạo mới "
+                            "— không tính pass, không lưu).",
+                        )
+                    )
+                elif otp_timed_out:
+                    with shared_lock:
+                        shared["fail"] += 1
+                        try:
+                            gmail_mode_store.mark_gmail_done(
+                                address, status="otp_timeout"
+                            )
+                        except OSError:
+                            pass
+                    self.events.put(("gmail_refresh", None))
+                    self.events.put(
+                        (
+                            "log",
+                            f"[{display}/{label_total}] ⊘ Bỏ tài khoản {address}: "
+                            "chờ quá 2 phút không thấy code về mail tổng "
+                            "(không lưu, tự bỏ qua ở các lượt sau).",
+                        )
+                    )
+                else:
+                    with shared_lock:
+                        shared["fail"] += 1
+                    if self.stop_event.is_set():
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] Đã dừng theo yêu cầu.",
+                            )
+                        )
+                    elif waitlisted:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] ✘ Bỏ lượt {address} vì "
+                                "Join the waitlist — bỏ proxy này.",
+                            )
+                        )
+                    else:
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] ✘ Đăng ký thất bại cho "
+                                f"{address} (giữ lại trong danh sách chưa xong để chạy lại).",
+                            )
+                        )
+                if facebook and not settings.direct:
+                    self.events.put(
+                        (
+                            "log",
+                            f"{lane_tag}Proxy #{proxy_index + 1} đẩy sang Facebook "
+                            "— bỏ proxy này, đổi sang proxy kế.",
+                        )
+                    )
+                elif burned and not settings.direct:
+                    self.events.put(
+                        (
+                            "log",
+                            f"{lane_tag}Proxy #{proxy_index + 1} bị Meta chặn "
+                            "— đổi sang proxy kế từ tài khoản sau.",
+                        )
+                    )
+                load_fail_strikes = 0
+                if load_failed and not settings.direct:
+                    load_fail_strikes = rotation.record_load_fail_strike(line)
+                    strike_note = (
+                        "hỏng lần 2/2, bỏ proxy này."
+                        if load_fail_strikes >= 2
+                        else "hỏng lần 1/2, lần sau vẫn dùng proxy này."
+                    )
+                    self.events.put(
+                        (
+                            "log",
+                            f"{lane_tag}Proxy #{proxy_index + 1} "
+                            f"({proxy_pool._proxy_display(line)}) lỗi tải trang — "
+                            f"{strike_note}",
+                        )
+                    )
+                drop_proxy = facebook or burned or waitlisted or (
+                    load_failed and load_fail_strikes >= 2
+                )
+                hold_proxy = (
+                    load_failed
+                    and not settings.direct
+                    and load_fail_strikes < 2
+                    and not facebook
+                )
+                if drop_proxy or (settings.direct and (load_failed or facebook)):
+                    if settings.direct:
+                        reason = (
+                            "đẩy sang Facebook"
+                            if facebook
+                            else "bị Meta chặn tạo tài khoản"
+                            if burned
+                            else "rơi vào 'Join the waitlist'"
+                            if waitlisted
+                            else "lỗi tải trang"
+                        )
+                        self.events.put(
+                            (
+                                "log",
+                                f"[{display}/{label_total}] IP máy (VPN) {reason} — "
+                                "dừng lượt chạy. Đổi server VPN (ưu tiên US) rồi chạy lại.",
+                            )
+                        )
+                        self.stop_event.set()
+                    else:
+                        reason = (
+                            "đẩy sang Facebook"
+                            if facebook
+                            else "bị Meta chặn tạo tài khoản"
+                            if burned
+                            else "bị 'Join the waitlist'"
+                            if waitlisted
+                            else "lỗi tải trang (2/2)"
+                        )
+                        if self._mark_proxy_bad(line):
+                            self.events.put(
+                                (
+                                    "log",
+                                    f"[{display}/{label_total}] Proxy "
+                                    f"{proxy_pool._proxy_display(line)} {reason} — "
+                                    "đã đưa vào ô Proxy lỗi.",
+                                )
+                            )
+                        rotation.retire_current()
+                elif not hold_proxy:
+                    rotation.advance_after_account(burned=burned)
+                with shared_lock:
+                    has_more = bool(shared["queue"])
+                if has_more and not self.stop_event.is_set():
+                    time.sleep(PAUSE_BETWEEN_ACCOUNTS_SECONDS)
+            finally:
+                with shared_lock:
+                    shared["vault"].release(card_holder["card"])
+
     def _run_helper(self, helper, address, index, total, meta=False,
                       muse_login=False, card_id="", card_holder=None,
-                      vault=None, vault_lock=None, relogin=False):
+                      vault=None, vault_lock=None, relogin=False,
+                      gmail_new_only=False):
         suffix = getattr(self._lane_local, "suffix", "")
         command = [sys.executable, str(helper), address, "--auto"]
         if meta:
@@ -1799,6 +2270,8 @@ class Coordinator:
             command.append("--muse-login")
         if relogin:
             command.append("--relogin")
+        if gmail_new_only:
+            command.append("--gmail-new-only")
         if card_id:
             # Thẻ kho đã giữ chỗ cho tài khoản này: helper chỉ
             # đọc đúng thẻ đó (id kho, không phải số thẻ).

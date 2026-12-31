@@ -13,6 +13,7 @@ from tkinter import ttk
 
 import storage
 from coordinator import Coordinator
+from ui.gmail_tab import GmailTab
 from ui.meta_tab import MetaTab
 from ui.muse_tab import MuseTab
 from ui.relogin_tab import ReloginTab
@@ -171,6 +172,11 @@ class MainWindow(tk.Tk):
         self.relogin_tab = ReloginTab(relogin_scroll.inner, self)
         self.relogin_tab.pack(fill="both", expand=True)
         notebook.add(relogin_scroll, text="Đăng nhập lại")
+        gmail_scroll = _ScrollableFrame(notebook)
+        self.gmail_tab = GmailTab(gmail_scroll.inner, self)
+        self.gmail_tab.pack(fill="both", expand=True)
+        notebook.add(gmail_scroll, text="Gmail (Mail tổng)")
+        notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         bottom = ttk.Frame(root)
         bottom.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -204,6 +210,17 @@ class MainWindow(tk.Tk):
         log_text.see("end")
         log_text.configure(state="disabled")
 
+    def _on_tab_changed(self, _event=None):
+        """Keep card vault views synced when switching between tabs."""
+        try:
+            self.muse_tab._refresh_vault()
+        except Exception:
+            pass
+        try:
+            self.gmail_tab.refresh_status()
+        except Exception:
+            pass
+
     def on_run_started(self, panel):
         """Tab vừa bấm Bắt đầu: ghi nhận panel đang chạy (để sự
         kiện bad_proxy / ip về đúng tab) và khoá cả hai tab."""
@@ -215,6 +232,7 @@ class MainWindow(tk.Tk):
         self.muse_tab.set_running(running)
         self.meta_tab.set_running(running)
         self.relogin_tab.set_running(running)
+        self.gmail_tab.set_running(running)
         self.stop_button.configure(state="normal" if running else "disabled")
 
     def _stop_registration(self):
@@ -272,6 +290,10 @@ class MainWindow(tk.Tk):
                         # Ô Mã mời luôn phản ánh đầu chuỗi hiện tại: mã
                         # của tài khoản thành công gần nhất.
                         self.muse_tab.set_invite(payload)
+                    elif kind == "gmail_invite":
+                        self.gmail_tab.set_invite(payload)
+                    elif kind == "gmail_refresh":
+                        self.gmail_tab.refresh_status()
                     elif kind == "progress":
                         (
                             lane_no,
@@ -305,6 +327,7 @@ class MainWindow(tk.Tk):
                         success, fail, stopped = payload
                         self.active_panel = None
                         self.set_running(False)
+                        self.gmail_tab.refresh_status()
                         note = "Đã dừng theo yêu cầu. " if stopped else ""
                         self.progress.set(
                             f"{note}Hoàn tất: {success} thành công, {fail} thất bại."

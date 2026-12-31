@@ -20,3 +20,10 @@ vault.json.tmp
 vault.pending.json.tmp
 cards.json
 cards.json.tmp
+proxies_gmail.txt
+bad-proxies-gmail.txt
+gmail_list.txt
+gmail_mode_config.json
+gmail_used.json
+gmail_used.json.tmp
+invite_gmail.txt
